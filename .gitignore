@@ -38,3 +38,6 @@ firmware/.vscode/
 # Logs / evidence
 logs/
 *.log
+#Agents / skills
+.agents/
+skills-lock.json
