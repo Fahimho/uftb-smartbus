@@ -2,20 +2,16 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Helper function: Check if the user is signed in
     function isAuthenticated() {
       return request.auth != null;
     }
 
-    // Helper function: Check if the user has a specific role
-    // FIXED: Added exists() check to prevent evaluation errors if user doc is missing
     function hasRole(role) {
       return isAuthenticated() && 
              exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
              get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == role;
     }
 
-    // Helper function: Check if user is an Admin or Operator
     function isAdminOrOperator() {
       return hasRole('admin') || hasRole('operator');
     }
@@ -40,35 +36,36 @@ service cloud.firestore {
       allow read: if isAuthenticated();
       allow write: if hasRole('admin');
     }
-    
+
     // 4. EMERGENCIES
     match /emergencyEvents/{eventId} {
       allow read: if isAdminOrOperator();
-      allow create: if isAuthenticated(); 
-      allow update: if isAdminOrOperator(); 
+      allow create: if isAuthenticated();
+      allow update: if isAdminOrOperator();
     }
 
-    // 5. TRIPS & ATTENDANCE (Students blocked here)
+    // 5. TRIPS & ATTENDANCE
     match /trips/{tripId} {
       allow read, write: if isAdminOrOperator();
     }
-    
+
     match /tripAttendance/{eventId} {
       allow read: if isAdminOrOperator();
-      allow create: if isAuthenticated(); 
-      allow update, delete: if false; 
+      allow create: if isAuthenticated();
+      allow update, delete: if false;
     }
 
-    // 6. CAPTURE PHOTO REQUESTS (MUST BE BEFORE DEFAULT DENY)
+    // 6. CAPTURE PHOTO REQUESTS
     match /capturePhotoRequests/{requestId} {
       allow read: if isAdminOrOperator();
-      allow create, update: if true; 
+      allow create, update: if true;
+      allow delete: if isAdminOrOperator();
     }
 
-    // 7. GPS History (For the blue trail line)
+    // 7. GPS HISTORY
     match /gpsHistory/{docId} {
       allow read: if isAuthenticated();
-      allow create: if true; 
+      allow create: if true;
     }
 
     // 7.5 BUS REQUESTS (Student Stop Requests)
@@ -78,14 +75,21 @@ service cloud.firestore {
       allow update: if isAuthenticated();
     }
 
-    // 8. DEFAULT DENY
-    match /{document=**} {
-      allow read, write: if false;
+    // 8. VOICE REQUESTS (Bus -> Admin inbox)
+    match /voiceRequests/{voiceId} {
+      allow read: if isAuthenticated();
+      allow create, update, delete: if isAdminOrOperator();
     }
 
-    //voice/audio
-    match /voiceRequests/{voiceId} {
-    allow read, write: if request.auth != null;
+    // 9. AUDIO BROADCASTS (Admin -> Bus speaker) — MISSING BEFORE, caused permission-denied list
+    match /audioBroadcasts/{broadcastId} {
+      allow read: if isAdminOrOperator();
+      allow create, update, delete: if isAdminOrOperator();
+    }
+
+    // 10. DEFAULT DENY (must stay LAST)
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }
