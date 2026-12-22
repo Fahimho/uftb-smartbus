@@ -1,33 +1,98 @@
 #pragma once
 #include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include "ResourceManager.h"
 
+// SIM800L driver (UART2: GSM RX = GPIO1, TX = GPIO2, 9600 baud; GPS owns Serial1).
+//
+// Phase 2 rewrite of the internals (the public calls used by main.cpp are unchanged):
+//  * every AT exchange waits for the real final result (OK / ERROR / +CME ERROR / +CMS ERROR /
+//    prompt / timeout); nothing is reported as successful just because bytes were transmitted;
+//  * SMS success == the modem answered "+CMGS: <ref>" followed by OK;
+//  * a call is "placed" only after ATD returned OK, "ringing" only after +CLCC reported the
+//    alerting state, "answered" only after +CLCC reported the active state;
+//  * waits use vTaskDelay (the calling task sleeps, nothing busy-loops), every wait is bounded;
+//  * sleep/wake uses the DTR line (MCP23017 GPA6) with AT+CSCLK=1. If DTR is not wired the line
+//    is pulled LOW by the divider, so the modem simply never sleeps (safe).
+//
+// THREADING: all operations except updateContacts()/diagLine() must be called from ONE task
+// (the alert worker, or setup() before the worker exists). Contacts are protected by a spinlock.
 class Sim800Manager {
 public:
-    Sim800Manager(int rxPin, int txPin);
-    void begin();
-    
+    enum CallResult : uint8_t { CALL_FAILED = 0, CALL_RINGED = 1, CALL_ANSWERED = 2 };
+
+    struct EmergencyReport {
+        bool       modemAlive;     // modem answered AT after wake
+        bool       networkOk;      // SIM ready + registered
+        uint8_t    smsTotal;       // contacts configured
+        uint8_t    smsSent;        // contacts for which +CMGS was confirmed
+        CallResult call;           // result of the call to the primary contact
+        bool       noContacts;     // nothing configured
+    };
+
+    Sim800Manager(int rxPin, int txPin, ResourceManager* rm = nullptr);
+
+    bool begin();                                   // true = modem answered AT
+
     // Called by main.cpp when MQTT receives new contacts
     void updateContacts(String numbers[], int count);
-    
-    // Triggered by Emergency Button (SMS to ALL, Call to PRIMARY)
-    void triggerEmergency(String busId, String lat, String lon);
-    
-    // Triggered by Admin via MQTT (Call ONLY)
+
+    // Emergency Button: SMS to ALL contacts, call the PRIMARY (index 0). Blocks the CALLING task
+    // (not the system) for up to ~2 minutes in the worst case.
+    EmergencyReport triggerEmergency(String busId, String lat, String lon);
+
+    // Admin via MQTT: call only. true = the call was placed and reached the ringing/active state.
     bool makeAdminCall(String phoneNumber);
-    
-    void sleepModem();
-    void wakeModem();
+
+    bool sleepModem();
+    bool wakeModem();
+
+    // Asks a running ADMIN call / network wait to stop early (an emergency is waiting). Safe to
+    // call from any task. triggerEmergency() clears it and is never aborted by it.
+    void requestAbort() { _abort = true; }
+
+    String diagLine();
 
 private:
+    // final result of one AT exchange
+    enum Result : int8_t { R_TIMEOUT = 0, R_RESULT_OK, R_ERROR, R_CME, R_CMS, R_EXPECT, R_NOCARRIER };
+
     int _rxPin;
     int _txPin;
     HardwareSerial* _serial;
-    
-    // Contact Storage
-    String _phoneNumbers[5]; // Max 5 numbers
-    int _numberCount;
+    ResourceManager* _rm;
 
-    void sendATCommand(String cmd, unsigned long timeout);
-    bool waitForNetwork();
-    bool sendSingleSMS(String phoneNumber, String message);
+    // contacts (spinlock protected)
+    char _numbers[5][24];
+    int  _numberCount;
+    portMUX_TYPE _mux;
+
+    // state (alert task only; diagLine() reads them racy-but-harmless for logging)
+    bool _alive;
+    bool _sleepEnabled;        // AT+CSCLK=1 active and DTR line available
+    bool _asleep;
+    bool _simReady;
+    bool _registered;
+    int  _csq;                 // 0..31, 99 = unknown, -1 = never read
+    uint32_t _atTimeouts;
+    uint32_t _smsOk, _smsFail, _callOk, _callFail;
+
+    volatile bool _abort;
+
+    char   _rx[512];
+    size_t _rxLen;
+
+    void   flushRx();
+    Result collect(uint32_t timeoutMs, const char* expect);
+    Result exchange(const char* cmd, uint32_t timeoutMs, const char* expect = nullptr);
+    void   logFailure(const char* what, Result r);
+
+    bool   probe(int tries, uint32_t perTryMs);
+    bool   simReady();
+    bool   waitForNetwork(uint32_t timeoutMs);
+    void   readSignal();
+    bool   sendSMS(const char* number, const char* text);
+    CallResult dial(const char* number, uint32_t ringMs);
+
+    static bool validNumber(const String& s, char* out, size_t outSize);
 };

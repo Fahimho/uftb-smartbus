@@ -8,11 +8,12 @@ static const uint8_t REG_GPPUA      = 0x0C;
 static const uint8_t REG_GPIOA      = 0x12;
 static const uint8_t REG_OLATA      = 0x14;
 
-// GPA0-3 inputs (buttons), GPA4-5 outputs (buzzer, RFID CS), GPA6-7 inputs.
-static const uint8_t IODIRA_VALUE   = 0xCF;
+// GPA0-3 inputs (buttons), GPA4-6 outputs (buzzer, RFID CS, SIM800L DTR), GPA7 input.
+// (Phase 1 value was 0xCF; Phase 2 makes GPA6 an output for the modem DTR line.)
+static const uint8_t IODIRA_VALUE   = 0x8F;
 // Pull-ups on the four buttons (active LOW).
 static const uint8_t GPPUA_VALUE    = 0x0F;
-// Idle output levels: buzzer LOW (off), RFID CS HIGH (deselected).
+// Idle output levels: buzzer LOW (off), RFID CS HIGH (deselected), modem DTR LOW (awake).
 static const uint8_t OLATA_IDLE     = (1 << MCP_PIN_RFID_CS);
 
 ResourceManager::ResourceManager() {
@@ -192,6 +193,10 @@ bool ResourceManager::verifyMcpConfig() {
 void ResourceManager::setRfidCS(bool active) {
     // Active LOW. Called by the MFRC522 chip-select callback while the SPI mutex is held.
     setOutputBit(MCP_PIN_RFID_CS, !active);
+}
+
+bool ResourceManager::setModemDTR(bool sleepAllowed) {
+    return setOutputBit(MCP_PIN_GSM_DTR, sleepAllowed);
 }
 
 bool ResourceManager::setBuzzer(bool on) {

@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import Layout from "../components/Layout";
 import LiveMap from "../components/LiveMap";
-import { AlertTriangle, Map as MapIcon, X, Camera, Mic, Square, Bus, Trash2, Wifi, UserPlus, Users, Eye, EyeOff } from "lucide-react";
+import { AlertTriangle, Map as MapIcon, X, Camera, Mic, Square, Bus, Trash2, Wifi, UserPlus, Users, Eye, EyeOff, Clock, Volume2 } from "lucide-react";
 import { ChevronLeft, ChevronRight, Download, RotateCcw } from "lucide-react";
 import { getFirestore, collection, onSnapshot, query, where, doc, deleteDoc } from "firebase/firestore";
 import { connectFirestoreEmulator } from "firebase/firestore";
@@ -27,6 +27,16 @@ connectFirestoreEmulator(db, "127.0.0.1", 8080);
 const storage = getStorage();
 connectStorageEmulator(storage, "127.0.0.1", 9199);
 
+function formatTTL(expiresAtIso: string): string {
+  if (!expiresAtIso) return "";
+  const ms = new Date(expiresAtIso).getTime() - Date.now();
+  if (ms <= 0) return "expired";
+  const mins = Math.floor(ms / 60000);
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return h > 0 ? `expires in ${h}h ${m}m` : `expires in ${m}m`;
+}
+
 export default function AdminDashboard() {
   const { user } = useAuth();
   const [activeTab, setActiveTab] = useState("dashboard");
@@ -34,19 +44,18 @@ export default function AdminDashboard() {
   const [emergencies, setEmergencies] = useState<any[]>([]);
   const [allTrips, setAllTrips] = useState<any[]>([]);
   const [openMapFor, setOpenMapFor] = useState<string | null>(null);
-  
+
   // Buses State
   const [allBuses, setAllBuses] = useState<any[]>([]);
   const [selectedBusId, setSelectedBusId] = useState<string | null>(null);
-  
-  // Map State
+
+  // Map / Camera / Audio Bus Selectors
   const [mapBusId, setMapBusId] = useState<string>("");
-  
-  // Camera State
   const [cameraBusId, setCameraBusId] = useState<string>("");
-  
-  // Audio State
   const [audioBusId, setAudioBusId] = useState<string>("");
+
+  // Active trip map (busId -> true if IN_PROGRESS)
+  const [activeTripBusIds, setActiveTripBusIds] = useState<Record<string, boolean>>({});
 
   // Fleet Setup Form State
   const [busName, setBusName] = useState("");
@@ -66,22 +75,34 @@ export default function AdminDashboard() {
   const [newStaffBusId, setNewStaffBusId] = useState("");
   const [showStaffPassword, setShowStaffPassword] = useState(false);
 
-  // Voice Request State (NEW)
+  // Voice / Audio State
+  const [broadcasts, setBroadcasts] = useState<any[]>([]);
   const [voiceRequests, setVoiceRequests] = useState<any[]>([]);
   const [listeningForBus, setListeningForBus] = useState(false);
   const [voiceUrls, setVoiceUrls] = useState<Record<string, string>>({});
   const listenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // State for Admin viewing trip attendance
+  // Audio recording state
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+  const recordSecondsRef = useRef<number>(0);   // real-time ref (fixes 1s bug)
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const MAX_RECORD_SECONDS_OPTIONS = [10, 15, 20, 30, 45, 60];
+  const [maxRecordSeconds, setMaxRecordSeconds] = useState<number>(() => {
+    const saved = Number(localStorage.getItem("adminMaxRecordSec") || "30");
+    return MAX_RECORD_SECONDS_OPTIONS.includes(saved) ? saved : 30;
+  });
+  useEffect(() => {
+    localStorage.setItem("adminMaxRecordSec", String(maxRecordSeconds));
+  }, [maxRecordSeconds]);
+
+  // Trip Attendance view
   const [viewingTripId, setViewingTripId] = useState<string | null>(null);
   const [viewingTripEvents, setViewingTripEvents] = useState<any[]>([]);
 
-  // Audio recording state
-  const [isRecording, setIsRecording] = useState(false);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
-
-  // 1. Listen to Attendance Events
+  // 1. Attendance
   useEffect(() => {
     const unsubscribe = onSnapshot(collection(db, "tripAttendance"), (snapshot) => {
       const eventList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }))
@@ -91,7 +112,7 @@ export default function AdminDashboard() {
     return () => unsubscribe();
   }, []);
 
-  // 2. Listen to Emergencies
+  // 2. Emergencies
   useEffect(() => {
     const q = query(collection(db, "emergencyEvents"), where("status", "==", "ACTIVE"));
     const unsub = onSnapshot(q, (snapshot) => {
@@ -102,7 +123,7 @@ export default function AdminDashboard() {
     return () => unsub();
   }, []);
 
-  // 3. Listen to ALL Trips
+  // 3. Trips (all for history)
   useEffect(() => {
     const unsub = onSnapshot(collection(db, "trips"), (snapshot) => {
       const list = snapshot.docs.map(d => ({ id: d.id, ...d.data() }))
@@ -112,7 +133,21 @@ export default function AdminDashboard() {
     return () => unsub();
   }, []);
 
-  // 4. Listen to all Operators (Staff)
+  // 3B. Active trips map (for Trip Gate)
+  useEffect(() => {
+    const q = query(collection(db, "trips"), where("status", "==", "IN_PROGRESS"));
+    const unsub = onSnapshot(q, (snapshot) => {
+      const map: Record<string, boolean> = {};
+      snapshot.docs.forEach(d => {
+        const bId = (d.data() as any).busId;
+        if (bId) map[bId] = true;
+      });
+      setActiveTripBusIds(map);
+    });
+    return () => unsub();
+  }, []);
+
+  // 4. Staff
   useEffect(() => {
     const q = query(collection(db, "users"), where("role", "==", "operator"));
     const unsub = onSnapshot(q, (snapshot) => {
@@ -122,9 +157,23 @@ export default function AdminDashboard() {
     return () => unsub();
   }, []);
 
-  // 5. Listen to Voice Requests (NEW)
+  // 5A. Broadcasts (Admin -> Bus)
   useEffect(() => {
-    if (!audioBusId) return;
+    if (!audioBusId) { setBroadcasts([]); return; }
+    const q = query(collection(db, "audioBroadcasts"), where("busId", "==", audioBusId));
+    const unsub = onSnapshot(q, (snapshot) => {
+      const now = Date.now();
+      const list = snapshot.docs.map(d => ({ id: d.id, ...d.data() }))
+        .filter((b: any) => !b.expiresAt || new Date(b.expiresAt).getTime() > now)
+        .sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      setBroadcasts(list);
+    });
+    return () => unsub();
+  }, [audioBusId]);
+
+  // 5B. Voice Requests (Bus -> Admin)
+  useEffect(() => {
+    if (!audioBusId) { setVoiceRequests([]); return; }
     const q = query(
       collection(db, "voiceRequests"),
       where("busId", "==", audioBusId),
@@ -144,7 +193,7 @@ export default function AdminDashboard() {
     return () => unsub();
   }, [audioBusId]);
 
-  // 6. NEW: Clear timeout when a new recording arrives
+  // 6. Clear listen timeout when recording arrives
   useEffect(() => {
     if (voiceRequests.length > 0 && listeningForBus) {
       if (listenTimerRef.current) {
@@ -157,27 +206,32 @@ export default function AdminDashboard() {
     }
   }, [voiceRequests, listeningForBus]);
 
-  // 7. Fetch ALL Buses on mount
+  // 7. Fetch ALL Buses
   const fetchAllBuses = () => {
     fetch("http://localhost:5000/api/trips/buses")
-      .then(res => res.json())
-      .then(data => {
-        setAllBuses(data);
-        if (data.length > 0 && !mapBusId) setMapBusId(data[0].busId);
-        if (data.length > 0 && !cameraBusId) setCameraBusId(data[0].busId);
-        if (data.length > 0 && !audioBusId) setAudioBusId(data[0].busId);
+      .then(res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
       })
-      .catch(err => console.error(err));
+      .then(data => {
+        if (!Array.isArray(data)) {
+          console.error("[Buses] unexpected response:", data);
+          return;
+        }
+        setAllBuses(data);
+        if (data.length > 0) {
+          if (!mapBusId) setMapBusId(data[0].busId);
+          if (!cameraBusId) setCameraBusId(data[0].busId);
+          if (!audioBusId) setAudioBusId(data[0].busId);
+        }
+      })
+      .catch(err => console.error("[Buses] fetch failed:", err));
   };
+  useEffect(() => { fetchAllBuses(); }, []);
 
-  useEffect(() => {
-    fetchAllBuses();
-  }, []);
-
-  // 8. Load Fleet Setup when selectedBusId changes
+  // 8. Load Fleet Setup
   useEffect(() => {
     if (!selectedBusId) return;
-    
     fetch(`http://localhost:5000/api/trips/setup/${selectedBusId}`)
       .then(res => res.json())
       .then(data => {
@@ -191,35 +245,23 @@ export default function AdminDashboard() {
           setHelperPhone(data.helperPhone || "");
           setEmergencyContacts(data.emergencyContacts || [""]);
         } else {
-          setBusName("");
-          setBusIp("Waiting for connection...");
-          setRoute("");
-          setDriverName("");
-          setDriverPhone("");
-          setHelperName("");
-          setHelperPhone("");
+          setBusName(""); setBusIp("Waiting for connection..."); setRoute("");
+          setDriverName(""); setDriverPhone(""); setHelperName(""); setHelperPhone("");
           setEmergencyContacts([""]);
         }
       })
       .catch(() => setEmergencyContacts([""]));
   }, [selectedBusId]);
 
-  // Save Fleet Setup
   const saveFleetSetup = async () => {
     if (!selectedBusId) return toast.error("No bus selected");
     const filteredNumbers = emergencyContacts.filter(n => n.trim() !== "");
-    
     const loading = toast.loading("Saving bus setup...");
     try {
       await fetch("http://localhost:5000/api/trips/setup", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ 
-          busId: selectedBusId, 
-          busName, 
-          route, driverName, driverPhone, helperName, helperPhone, 
-          emergencyContacts: filteredNumbers 
-        })
+        body: JSON.stringify({ busId: selectedBusId, busName, route, driverName, driverPhone, helperName, helperPhone, emergencyContacts: filteredNumbers })
       });
       toast.success("Bus setup saved successfully!", { id: loading });
       fetchAllBuses();
@@ -228,100 +270,59 @@ export default function AdminDashboard() {
     }
   };
 
-  // Create Operator (Staff)
   const handleCreateStaff = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newStaffEmail || !newStaffPassword || !newStaffBusId) {
-      return toast.error("Please fill all fields");
-    }
-
+    if (!newStaffEmail || !newStaffPassword || !newStaffBusId) return toast.error("Please fill all fields");
     const loading = toast.loading("Creating staff account...");
-    
     try {
       const token = await auth.currentUser?.getIdToken();
-      
-      if (!token) {
-        toast.error("Session expired. Please log in again.", { id: loading });
-        return;
-      }
-
+      if (!token) { toast.error("Session expired. Please log in again.", { id: loading }); return; }
       const res = await fetch("http://localhost:5000/api/auth/register-staff", {
         method: "POST",
-        headers: { 
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${token}` 
-        },
-        body: JSON.stringify({
-          email: newStaffEmail,
-          password: newStaffPassword,
-          displayName: newStaffName,
-          role: "operator",
-          assignedBusId: newStaffBusId
-        })
+        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+        body: JSON.stringify({ email: newStaffEmail, password: newStaffPassword, displayName: newStaffName, role: "operator", assignedBusId: newStaffBusId })
       });
-
       const data = await res.json();
-
       if (res.ok) {
         toast.success("Operator created successfully!", { id: loading });
-        setNewStaffName("");
-        setNewStaffEmail("");
-        setNewStaffPassword("");
-        setNewStaffBusId("");
+        setNewStaffName(""); setNewStaffEmail(""); setNewStaffPassword(""); setNewStaffBusId("");
       } else {
         toast.error(data.error || "Backend rejected the request", { id: loading });
       }
     } catch (err: any) {
-      console.error("Fetch Error:", err);
       toast.error(`Error: ${err.message}`, { id: loading });
     }
   };
 
-  // Delete Operator (Staff)
   const handleDeleteStaff = async (staffId: string, staffName: string) => {
     if (!window.confirm(`Are you sure you want to delete ${staffName}?`)) return;
-    try {
-      await deleteDoc(doc(db, "users", staffId));
-      toast.success(`Deleted ${staffName}`);
-    } catch (err) {
-      toast.error("Failed to delete staff");
-    }
+    try { await deleteDoc(doc(db, "users", staffId)); toast.success(`Deleted ${staffName}`); }
+    catch { toast.error("Failed to delete staff"); }
   };
 
-  // Auto-generate Bus ID and create
   const handleCreateNewBus = () => {
     let highestNum = 0;
     allBuses.forEach(b => {
       const match = b.busId.match(/BUS-(\d+)/);
-      if (match) {
-        const num = parseInt(match[1], 10);
-        if (num > highestNum) highestNum = num;
-      }
+      if (match) { const num = parseInt(match[1], 10); if (num > highestNum) highestNum = num; }
     });
-    
     const nextNum = highestNum + 1;
     const newId = `BUS-${String(nextNum).padStart(2, '0')}`;
-    
     setSelectedBusId(newId);
     toast.success(`Created new empty bus: ${newId}. Fill details and save.`);
   };
 
-  // Delete a bus
   const handleDeleteBus = async (busId: string, e: React.MouseEvent) => {
     e.stopPropagation();
     if (!window.confirm(`Are you sure you want to delete ${busId}? This cannot be undone.`)) return;
-    
     try {
       await deleteDoc(doc(db, "buses", busId));
       toast.success(`Deleted ${busId}`);
       if (selectedBusId === busId) setSelectedBusId(null);
       fetchAllBuses();
-    } catch (err) {
-      toast.error("Failed to delete bus");
-    }
+    } catch { toast.error("Failed to delete bus"); }
   };
 
-  // Handle View Trip Attendance
   const handleViewTrip = (tripId: string) => {
     setViewingTripId(tripId);
     const q = query(collection(db, "tripAttendance"), where("tripId", "==", tripId));
@@ -333,12 +334,29 @@ export default function AdminDashboard() {
     return () => unsub();
   };
 
-  // NEW: Handle Listen to Bus
+  const getBusName = (busId: string) => {
+    if (!busId) return "Not Assigned";
+    const bus = allBuses.find(b => b.busId === busId);
+    return bus ? bus.busName || "Unnamed" : busId;
+  };
+
+  const requireActiveTrip = (busId: string) => {
+    if (!busId) {
+      toast.error("Select a bus first");
+      return false;
+    }
+    if (!activeTripBusIds[busId]) {
+      toast.error(`Trip is not started on ${getBusName(busId)} (${busId})`, { id: "trip-gate" });
+      return false;
+    }
+    return true;
+  };
+
+  // --- Listen to Bus ---
   const handleListenToBus = async () => {
-    if (!audioBusId) return toast.error("Select a bus first!");
+    if (!requireActiveTrip(audioBusId)) return;
     setListeningForBus(true);
     toast.loading("Recording request sent. Waiting for bus...", { id: "listen" });
-
     try {
       const res = await fetch("http://localhost:5000/api/trips/voice/request", {
         method: "POST",
@@ -358,37 +376,55 @@ export default function AdminDashboard() {
         toast.error(data.error || "Failed to send request", { id: "listen" });
         setListeningForBus(false);
       }
-    } catch (err) {
+    } catch {
       toast.error("Network error", { id: "listen" });
       setListeningForBus(false);
     }
   };
 
-  // Audio recording functions (Admin → Bus broadcast)
+  // --- Speak to Bus Recording ---
+  const stopRecording = () => {
+    if (recordTimerRef.current) { clearInterval(recordTimerRef.current); recordTimerRef.current = null; }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      mediaRecorderRef.current.stop();
+    }
+    setIsRecording(false);
+  };
+
   const startRecording = async () => {
-    if (!audioBusId) return toast.error("No bus selected for audio");
+    if (!requireActiveTrip(audioBusId)) return;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const recorder = new MediaRecorder(stream);
       audioChunksRef.current = [];
+      recordSecondsRef.current = 0;
+      setRecordSeconds(0);
 
       recorder.ondataavailable = (e) => audioChunksRef.current.push(e.data);
       recorder.onstop = async () => {
+        const durationAtStop = Math.max(1, recordSecondsRef.current);
+        recordSecondsRef.current = 0;
+        setRecordSeconds(0);
+        stream.getTracks().forEach(t => t.stop());
         const blob = new Blob(audioChunksRef.current, { type: "audio/webm" });
         const reader = new FileReader();
         reader.readAsDataURL(blob);
         reader.onloadend = async () => {
           const base64Audio = reader.result as string;
-          const loadingToast = toast.loading("Sending voice message...");
+          const loadingToast = toast.loading(`Sending voice to ${getBusName(audioBusId)}...`);
           try {
-            await fetch("http://localhost:5000/api/trips/audio/send", {
+            const res = await fetch("http://localhost:5000/api/trips/audio/send", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ busId: audioBusId, audioBase64: base64Audio })
+              body: JSON.stringify({ busId: audioBusId, audioBase64: base64Audio, durationSec: durationAtStop })
             });
-            toast.success("Voice message sent to bus!", { id: loadingToast });
-          } catch (err) {
-            toast.error("Failed to send message.", { id: loadingToast });
+            if (res.ok) toast.success(`Voice message sent to ${getBusName(audioBusId)}!`, { id: loadingToast });
+            else {
+              const errData = await res.json().catch(() => ({}));
+              toast.error(errData.error || `Failed (HTTP ${res.status})`, { id: loadingToast });
+            }
+          } catch {
+            toast.error("Network error while sending voice", { id: loadingToast });
           }
         };
       };
@@ -396,28 +432,67 @@ export default function AdminDashboard() {
       recorder.start();
       mediaRecorderRef.current = recorder;
       setIsRecording(true);
-    } catch (err) {
+
+      recordTimerRef.current = setInterval(() => {
+        recordSecondsRef.current += 1;
+        setRecordSeconds(recordSecondsRef.current);
+        if (recordSecondsRef.current >= maxRecordSeconds) {
+          stopRecording();
+        }
+      }, 1000);
+    } catch {
       toast.error("Microphone access denied.");
     }
   };
 
-  const stopRecording = () => {
-    if (mediaRecorderRef.current) {
-      mediaRecorderRef.current.stop();
-      setIsRecording(false);
-    }
+  // --- Delete helpers ---
+  const handleDeleteBroadcast = async (id: string) => {
+    if (!window.confirm(`Delete this voice message for ${getBusName(audioBusId)}?`)) return;
+    const t = toast.loading("Deleting voice message...");
+    try {
+      const res = await fetch(`http://localhost:5000/api/trips/audio/${id}`, { method: "DELETE" });
+      if (res.ok) toast.success("Voice message deleted", { id: t });
+      else toast.error("Failed to delete voice message", { id: t });
+    } catch { toast.error("Network error", { id: t }); }
   };
 
-  // Helper to get bus name
-  const getBusName = (busId: string) => {
-    if (!busId) return "Not Assigned";
-    const bus = allBuses.find(b => b.busId === busId);
-    return bus ? bus.busName || "Unnamed" : busId;
+  const handleClearAllBroadcasts = async () => {
+    if (broadcasts.length === 0) return toast.error("No voice messages to clear");
+    if (!window.confirm(`Delete ALL ${broadcasts.length} voice messages for ${getBusName(audioBusId)} (${audioBusId})?`)) return;
+    const t = toast.loading("Clearing voice messages...");
+    try {
+      const res = await fetch(`http://localhost:5000/api/trips/audio/bus/${audioBusId}`, { method: "DELETE" });
+      if (res.ok) toast.success("All voice messages cleared", { id: t });
+      else toast.error("Failed to clear voice messages", { id: t });
+    } catch { toast.error("Network error", { id: t }); }
+  };
+
+  const handleDeleteVoice = async (id: string) => {
+    if (!window.confirm(`Delete this recording from ${getBusName(audioBusId)}?`)) return;
+    const t = toast.loading("Deleting recording...");
+    try {
+      const res = await fetch(`http://localhost:5000/api/trips/voice/${id}`, { method: "DELETE" });
+      if (res.ok) {
+        toast.success("Recording deleted", { id: t });
+        setVoiceUrls(prev => { const c = { ...prev }; delete c[id]; return c; });
+      } else toast.error("Failed to delete recording", { id: t });
+    } catch { toast.error("Network error", { id: t }); }
+  };
+
+  const handleClearAllVoice = async () => {
+    if (voiceRequests.length === 0) return toast.error("No recordings to clear");
+    if (!window.confirm(`Delete ALL ${voiceRequests.length} recordings for ${getBusName(audioBusId)} (${audioBusId})?`)) return;
+    const t = toast.loading("Clearing recordings...");
+    try {
+      const res = await fetch(`http://localhost:5000/api/trips/voice/bus/${audioBusId}`, { method: "DELETE" });
+      if (res.ok) toast.success("All recordings cleared", { id: t });
+      else toast.error("Failed to clear recordings", { id: t });
+    } catch { toast.error("Network error", { id: t }); }
   };
 
   return (
     <Layout activeTab={activeTab} setActiveTab={setActiveTab}>
-      
+
       {/* ========================================== */}
       {/* DASHBOARD TAB */}
       {/* ========================================== */}
@@ -485,7 +560,6 @@ export default function AdminDashboard() {
         <div style={{ background: "white", padding: 32, borderRadius: 12 }}>
           <h2 style={{ marginTop: 0 }}>Trip History</h2>
           <p style={{ color: "#64748b" }}>Click on any row to view that trip's attendance.</p>
-          
           {allTrips.length === 0 ? (
             <p>No trips found.</p>
           ) : (
@@ -666,14 +740,10 @@ export default function AdminDashboard() {
       {/* ========================================== */}
       {activeTab === "buses" && (
         <div style={{ display: "grid", gridTemplateColumns: "300px 1fr", gap: 24 }}>
-          
           <div style={{ background: "white", padding: 24, borderRadius: 12, boxShadow: "0 1px 3px rgb(0 0 0 / 0.1)" }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
               <h3 style={{ margin: 0 }}>Buses</h3>
-              <button 
-                onClick={handleCreateNewBus} 
-                style={{ padding: "6px 12px", background: "#3b82f6", color: "white", border: "none", borderRadius: 6, cursor: "pointer", fontWeight: "bold", fontSize: 13 }}
-              >
+              <button onClick={handleCreateNewBus} style={{ padding: "6px 12px", background: "#3b82f6", color: "white", border: "none", borderRadius: 6, cursor: "pointer", fontWeight: "bold", fontSize: 13 }}>
                 + Add Bus
               </button>
             </div>
@@ -689,11 +759,7 @@ export default function AdminDashboard() {
                 }}
               >
                 <span>{bus.busName || "Unnamed"} ({bus.busId})</span>
-                <Trash2 
-                  size={16} 
-                  onClick={(e) => handleDeleteBus(bus.busId, e)} 
-                  style={{ color: "#ef4444", cursor: "pointer" }} 
-                />
+                <Trash2 size={16} onClick={(e) => handleDeleteBus(bus.busId, e)} style={{ color: "#ef4444", cursor: "pointer" }} />
               </div>
             ))}
             {allBuses.length === 0 && <p style={{ color: "#64748b", fontSize: 14 }}>No buses yet. Click + to add.</p>}
@@ -708,7 +774,6 @@ export default function AdminDashboard() {
             ) : (
               <>
                 <h2 style={{ marginTop: 0 }}>Setup: {selectedBusId}</h2>
-                
                 <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "12px 16px", background: "#f0fdf4", border: "1px solid #bbf7d0", borderRadius: 8, marginBottom: 24 }}>
                   <Wifi size={20} color="#166534" />
                   <div>
@@ -716,13 +781,7 @@ export default function AdminDashboard() {
                     <div style={{ fontSize: 16, fontWeight: "bold" }}>{busIp}</div>
                   </div>
                   {busIp !== "Waiting for connection..." && (
-                    <button 
-                      onClick={() => {
-                        navigator.clipboard.writeText(busIp);
-                        toast.success("IP copied to clipboard!");
-                      }}
-                      style={{ marginLeft: "auto", padding: "6px 12px", background: "#10b981", color: "white", border: "none", borderRadius: 6, cursor: "pointer", fontSize: 12, fontWeight: "bold" }}
-                    >
+                    <button onClick={() => { navigator.clipboard.writeText(busIp); toast.success("IP copied to clipboard!"); }} style={{ marginLeft: "auto", padding: "6px 12px", background: "#10b981", color: "white", border: "none", borderRadius: 6, cursor: "pointer", fontSize: 12, fontWeight: "bold" }}>
                       Copy
                     </button>
                   )}
@@ -757,7 +816,6 @@ export default function AdminDashboard() {
                 <div style={{ marginTop: 24, padding: 24, background: "#f8fafc", borderRadius: 8, border: "1px solid #e2e8f0" }}>
                   <h3 style={{ marginTop: 0, color: "#0f172a" }}>Emergency Contacts (Admin)</h3>
                   <p style={{ color: "#64748b", fontSize: 14, marginBottom: 16 }}>When the emergency button is pressed, an SMS goes to ALL these numbers, and a call goes to the Primary number.</p>
-                  
                   {emergencyContacts.map((num, index) => (
                     <div key={index} style={{ display: "flex", gap: 12, marginBottom: 8 }}>
                       <input 
@@ -772,29 +830,19 @@ export default function AdminDashboard() {
                         style={{ padding: 10, border: "1px solid #cbd5e1", borderRadius: 6, flex: 1 }}
                       />
                       {index > 0 && (
-                        <button 
-                          onClick={() => setEmergencyContacts(emergencyContacts.filter((_, i) => i !== index))}
-                          style={{ padding: "8px 12px", background: "#fee2e2", color: "#b91c1c", border: "none", borderRadius: 6, cursor: "pointer" }}
-                        >
+                        <button onClick={() => setEmergencyContacts(emergencyContacts.filter((_, i) => i !== index))} style={{ padding: "8px 12px", background: "#fee2e2", color: "#b91c1c", border: "none", borderRadius: 6, cursor: "pointer" }}>
                           Remove
                         </button>
                       )}
                     </div>
                   ))}
-                  
-                  <button 
-                    onClick={() => setEmergencyContacts([...emergencyContacts, ""])}
-                    style={{ marginTop: 8, padding: "8px 16px", background: "#e2e8f0", border: "none", borderRadius: 6, cursor: "pointer", fontWeight: "bold" }}
-                  >
+                  <button onClick={() => setEmergencyContacts([...emergencyContacts, ""])} style={{ marginTop: 8, padding: "8px 16px", background: "#e2e8f0", border: "none", borderRadius: 6, cursor: "pointer", fontWeight: "bold" }}>
                     + Add Optional Number
                   </button>
                 </div>
 
                 <div style={{ marginTop: 24, display: "flex", justifyContent: "flex-end" }}>
-                  <button 
-                    onClick={saveFleetSetup}
-                    style={{ padding: "12px 32px", background: "#3b82f6", color: "white", border: "none", borderRadius: 8, cursor: "pointer", fontWeight: "bold", fontSize: 16 }}
-                  >
+                  <button onClick={saveFleetSetup} style={{ padding: "12px 32px", background: "#3b82f6", color: "white", border: "none", borderRadius: 8, cursor: "pointer", fontWeight: "bold", fontSize: 16 }}>
                     Save Bus Setup
                   </button>
                 </div>
@@ -809,17 +857,14 @@ export default function AdminDashboard() {
       {/* ========================================== */}
       {activeTab === "staff" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 24 }}>
-          
           <div style={{ background: "white", padding: 32, borderRadius: 12 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 24 }}>
               <UserPlus size={24} color="#3b82f6" />
               <h2 style={{ margin: 0 }}>Create New Operator</h2>
             </div>
-            
             <form onSubmit={handleCreateStaff} style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
               <input placeholder="Full Name" value={newStaffName} onChange={e => setNewStaffName(e.target.value)} style={{ padding: 10, borderRadius: 6, border: "1px solid #cbd5e1" }} required />
               <input type="email" placeholder="Email Address" value={newStaffEmail} onChange={e => setNewStaffEmail(e.target.value)} style={{ padding: 10, borderRadius: 6, border: "1px solid #cbd5e1" }} required />
-              
               <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
                 <input 
                   type={showStaffPassword ? "text" : "password"} 
@@ -829,21 +874,14 @@ export default function AdminDashboard() {
                   style={{ width: "100%", padding: 10, paddingRight: 40, borderRadius: 6, border: "1px solid #cbd5e1" }} 
                   required 
                 />
-                <div 
-                  onClick={() => setShowStaffPassword(!showStaffPassword)}
-                  style={{ position: "absolute", right: 12, cursor: "pointer", color: "#94a3b8" }}
-                >
+                <div onClick={() => setShowStaffPassword(!showStaffPassword)} style={{ position: "absolute", right: 12, cursor: "pointer", color: "#94a3b8" }}>
                   {showStaffPassword ? <EyeOff size={18} /> : <Eye size={18} />}
                 </div>
               </div>
-
               <select value={newStaffBusId} onChange={e => setNewStaffBusId(e.target.value)} style={{ padding: 10, borderRadius: 6, border: "1px solid #cbd5e1" }} required>
                 <option value="">-- Assign to Bus --</option>
-                {allBuses.map(b => (
-                  <option key={b.busId} value={b.busId}>{b.busName || "Unnamed"} ({b.busId})</option>
-                ))}
+                {allBuses.map(b => <option key={b.busId} value={b.busId}>{b.busName || "Unnamed"} ({b.busId})</option>)}
               </select>
-              
               <button type="submit" style={{ gridColumn: "span 2", padding: "12px", background: "#3b82f6", color: "white", border: "none", borderRadius: 8, fontWeight: "bold", fontSize: 16, cursor: "pointer" }}>
                 Create Operator Account
               </button>
@@ -855,7 +893,6 @@ export default function AdminDashboard() {
               <Users size={24} color="#3b82f6" />
               <h2 style={{ margin: 0 }}>Active Operators</h2>
             </div>
-
             {staffList.length === 0 ? (
               <p style={{ color: "#64748b" }}>No operators created yet.</p>
             ) : (
@@ -879,10 +916,7 @@ export default function AdminDashboard() {
                         </span>
                       </td>
                       <td style={{ padding: "16px" }}>
-                        <button 
-                          onClick={() => handleDeleteStaff(staff.id, staff.displayName)}
-                          style={{ padding: "6px 12px", background: "#fee2e2", color: "#b91c1c", border: "none", borderRadius: 6, cursor: "pointer", fontWeight: "bold" }}
-                        >
+                        <button onClick={() => handleDeleteStaff(staff.id, staff.displayName)} style={{ padding: "6px 12px", background: "#fee2e2", color: "#b91c1c", border: "none", borderRadius: 6, cursor: "pointer", fontWeight: "bold" }}>
                           Delete
                         </button>
                       </td>
@@ -902,11 +936,8 @@ export default function AdminDashboard() {
         <div style={{ padding: "32px 32px 0 32px" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
             <h3 style={{ marginTop: 0 }}>Live Fleet Map</h3>
-            <select 
-              value={mapBusId} 
-              onChange={(e) => setMapBusId(e.target.value)}
-              style={{ padding: "8px 16px", borderRadius: 6, border: "1px solid #cbd5e1", fontWeight: "bold" }}
-            >
+            <select value={mapBusId} onChange={(e) => setMapBusId(e.target.value)} style={{ padding: "8px 16px", borderRadius: 6, border: "1px solid #cbd5e1", fontWeight: "bold" }}>
+              {allBuses.length === 0 && <option value="">-- No buses --</option>}
               {allBuses.map(b => <option key={b.busId} value={b.busId}>{b.busName} ({b.busId})</option>)}
             </select>
           </div>
@@ -921,29 +952,29 @@ export default function AdminDashboard() {
         <div style={{ background: "white", padding: 32, borderRadius: 12 }}>
           <h2 style={{ marginTop: 0 }}>Capture Photo</h2>
           <p>Request a live image from the bus camera.</p>
-          
           <div style={{ display: "flex", gap: 16, alignItems: "center", marginTop: 24 }}>
-            <select 
-              value={cameraBusId} 
-              onChange={(e) => setCameraBusId(e.target.value)}
-              style={{ padding: "12px", borderRadius: 6, border: "1px solid #cbd5e1", fontWeight: "bold" }}
-            >
+            <select value={cameraBusId} onChange={(e) => setCameraBusId(e.target.value)} style={{ padding: "12px", borderRadius: 6, border: "1px solid #cbd5e1", fontWeight: "bold" }}>
+              {allBuses.length === 0 && <option value="">-- No buses --</option>}
               {allBuses.map(b => <option key={b.busId} value={b.busId}>{b.busName} ({b.busId})</option>)}
             </select>
-
             <button 
               onClick={async () => {
-                if (!cameraBusId) return toast.error("Select a bus first!");
+                if (!requireActiveTrip(cameraBusId)) return;
                 const loading = toast.loading("Triggering camera...");
                 await fetch("http://localhost:5000/api/trips/photo/request", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ busId: cameraBusId }) });
                 toast.success("Capture command sent!", { id: loading });
               }}
-              style={{ padding: "12px 24px", background: "#3b82f6", color: "white", border: "none", borderRadius: 8, cursor: "pointer", fontWeight: "bold", display: "flex", alignItems: "center", gap: 8 }}
+              disabled={!activeTripBusIds[cameraBusId]}
+              style={{ padding: "12px 24px", background: "#3b82f6", color: "white", border: "none", borderRadius: 8, cursor: activeTripBusIds[cameraBusId] ? "pointer" : "not-allowed", opacity: activeTripBusIds[cameraBusId] ? 1 : 0.5, fontWeight: "bold", display: "flex", alignItems: "center", gap: 8 }}
             >
               <Camera size={18} /> Trigger Camera
             </button>
           </div>
-
+          {!activeTripBusIds[cameraBusId] && (
+            <div style={{ background: "#fef3c7", border: "1px solid #f59e0b", color: "#b45309", padding: "10px 16px", borderRadius: 8, marginTop: 16, fontWeight: 600 }}>
+              ⚠ Trip is not started on {getBusName(cameraBusId)} ({cameraBusId}). Start a trip first to trigger the camera.
+            </div>
+          )}
           <div style={{ marginTop: 32 }}>
             <PhotoGallery selectedBusId={cameraBusId} busName={getBusName(cameraBusId)} />
           </div>
@@ -951,100 +982,188 @@ export default function AdminDashboard() {
       )}
 
       {/* ========================================== */}
-      {/* AUDIO TAB (Voice Messages) */}
+      {/* AUDIO TAB (Voice Messages - Multi-Bus) */}
       {/* ========================================== */}
       {activeTab === "audio" && (
-        <div style={{ background: "white", padding: 32, borderRadius: 12 }}>
-          <h2 style={{ marginTop: 0 }}>Voice Messages</h2>
-          <p>Record a message to broadcast to the bus, or request a live recording from the bus.</p>
-          
-          <div style={{ display: "flex", gap: 16, alignItems: "center", marginTop: 24, flexWrap: "wrap" }}>
-            <select 
-              value={audioBusId} 
-              onChange={(e) => setAudioBusId(e.target.value)}
-              style={{ padding: "12px", borderRadius: 6, border: "1px solid #cbd5e1", fontWeight: "bold" }}
-            >
-              {allBuses.map(b => <option key={b.busId} value={b.busId}>{b.busName} ({b.busId})</option>)}
-            </select>
+        <div style={{ display: "flex", flexDirection: "column", gap: 24 }}>
 
-            {!isRecording ? (
-              <button onClick={startRecording} style={{ padding: "12px 24px", background: "#ef4444", color: "white", border: "none", borderRadius: 8, cursor: "pointer", fontWeight: "bold", display: "flex", alignItems: "center", gap: 8 }}>
-                <Mic size={18} /> Start Recording (Broadcast)
-              </button>
-            ) : (
-              <button onClick={stopRecording} style={{ padding: "12px 24px", background: "#10b981", color: "white", border: "none", borderRadius: 8, cursor: "pointer", fontWeight: "bold", display: "flex", alignItems: "center", gap: 8 }}>
-                <Square size={18} /> Stop & Send
-              </button>
-            )}
-
-            <button 
-              onClick={handleListenToBus}
-              disabled={listeningForBus}
-              style={{ padding: "12px 24px", background: listeningForBus ? "#cbd5e1" : "#8b5cf6", color: "white", border: "none", borderRadius: 8, cursor: listeningForBus ? "not-allowed" : "pointer", fontWeight: "bold", display: "flex", alignItems: "center", gap: 8 }}
-            >
-              🎧 {listeningForBus ? "Listening..." : "Listen to Bus"}
-            </button>
+          {/* SHARED BUS SELECTOR */}
+          <div style={{ background: "white", padding: 24, borderRadius: 12, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 16 }}>
+            <div>
+              <h2 style={{ margin: 0 }}>Voice & Messages</h2>
+              <p style={{ margin: "4px 0 0 0", color: "#64748b", fontSize: 14 }}>
+                Speak to a bus speaker or listen to recordings from the bus. A trip must be active on the selected bus.
+              </p>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+              <span style={{ fontWeight: "bold", color: "#334155" }}>Selected Bus:</span>
+              <select 
+                value={audioBusId} 
+                onChange={(e) => { setAudioBusId(e.target.value); setListeningForBus(false); }}
+                style={{ padding: "10px 16px", borderRadius: 8, border: "1px solid #cbd5e1", fontWeight: "bold", fontSize: 15 }}
+              >
+                {allBuses.length === 0 && <option value="">-- No buses --</option>}
+                {allBuses.map(b => <option key={b.busId} value={b.busId}>{b.busName} ({b.busId})</option>)}
+              </select>
+            </div>
           </div>
 
-          <div style={{ marginTop: 32 }}>
-            <h3>🎧 Voice Inbox — {getBusName(audioBusId)}</h3>
-            {voiceRequests.length === 0 ? (
-              <p style={{ color: "#64748b" }}>No recordings yet. Click "Listen to Bus" to request one.</p>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                {voiceRequests.map((v) => (
-                  <div key={v.id} style={{ padding: 16, border: "1px solid #e2e8f0", borderRadius: 8, background: "#f8fafc" }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-                      <strong>Recording from {getBusName(v.busId)}</strong>
-                      <span style={{ color: "#64748b", fontSize: 14 }}>{new Date(v.uploadedAt).toLocaleString()} · {v.durationSeconds}s</span>
-                    </div>
-                    {voiceUrls[v.id] && (
-                      <audio controls src={voiceUrls[v.id]} style={{ width: "100%" }} />
-                    )}
-                    {voiceUrls[v.id] && (
-                      <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
-                        <button 
-                          onClick={() => {
-                            const a = document.createElement("a");
-                            a.href = voiceUrls[v.id];
-                            a.download = `${getBusName(v.busId)}_${v.id}.mp3`;
-                            a.click();
-                          }}
-                          style={{ padding: "6px 12px", background: "#3b82f6", color: "white", border: "none", borderRadius: 6, cursor: "pointer", fontSize: 12, fontWeight: "bold" }}
-                        >
-                          ⬇ Download
-                        </button>
-                        <button 
-                          onClick={async () => {
-                            if (!window.confirm("Delete this recording from database and storage?")) return;
-                            const loadingToast = toast.loading("Deleting recording...");
-                            try {
-                              const res = await fetch(`http://localhost:5000/api/trips/voice/${v.id}`, { method: "DELETE" });
-                              if (res.ok) {
-                                toast.success("Recording deleted", { id: loadingToast });
-                                setVoiceUrls(prev => {
-                                  const copy = { ...prev };
-                                  delete copy[v.id];
-                                  return copy;
-                                });
-                              } else {
-                                toast.error("Failed to delete recording", { id: loadingToast });
-                              }
-                            } catch (err) {
-                              toast.error("Network error", { id: loadingToast });
-                            }
-                          }}
-                          style={{ padding: "6px 12px", background: "#ef4444", color: "white", border: "none", borderRadius: 6, cursor: "pointer", fontSize: 12, fontWeight: "bold" }}
-                        >
-                          🗑 Delete
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                ))}
+          {/* SECTION 1: SPEAK TO BUS */}
+          <div style={{ background: "white", padding: 32, borderRadius: 12 }}>
+            <h3 style={{ marginTop: 0, display: "flex", alignItems: "center", gap: 8 }}>
+              <Mic size={20} color="#ef4444" /> Speak to Bus
+            </h3>
+            <p style={{ color: "#64748b", fontSize: 14, marginTop: 0 }}>
+              Record up to {maxRecordSeconds} seconds and play on the selected bus speaker. Auto-deletes after 2 hours.
+            </p>
+
+            {!activeTripBusIds[audioBusId] && (
+              <div style={{ background: "#fef3c7", border: "1px solid #f59e0b", color: "#b45309", padding: "10px 16px", borderRadius: 8, marginBottom: 16, fontWeight: 600 }}>
+                ⚠ Trip is not started on {getBusName(audioBusId)} ({audioBusId}). Start a trip first to speak to the bus.
               </div>
             )}
+
+            <div style={{ display: "flex", gap: 16, alignItems: "center", flexWrap: "wrap", marginBottom: 12 }}>
+              {!isRecording ? (
+                <button
+                  onClick={startRecording}
+                  disabled={!activeTripBusIds[audioBusId]}
+                  style={{ padding: "12px 24px", background: "#ef4444", color: "white", border: "none", borderRadius: 8, cursor: activeTripBusIds[audioBusId] ? "pointer" : "not-allowed", opacity: activeTripBusIds[audioBusId] ? 1 : 0.5, fontWeight: "bold", display: "flex", alignItems: "center", gap: 8 }}
+                >
+                  <Mic size={18} /> Start Recording
+                </button>
+              ) : (
+                <>
+                  <button onClick={stopRecording} style={{ padding: "12px 24px", background: "#10b981", color: "white", border: "none", borderRadius: 8, cursor: "pointer", fontWeight: "bold", display: "flex", alignItems: "center", gap: 8 }}>
+                    <Square size={18} /> Stop & Send
+                  </button>
+                  <span style={{ fontWeight: "bold", color: "#ef4444", fontSize: 16, display: "flex", alignItems: "center", gap: 6 }}>
+                    <Clock size={18} /> 00:{String(recordSeconds).padStart(2, "0")} / 00:{String(maxRecordSeconds).padStart(2, "0")}
+                  </span>
+                </>
+              )}
+            </div>
+            <div style={{ display: "flex", gap: 12, alignItems: "center", marginBottom: 24 }}>
+              <span style={{ color: "#64748b", fontSize: 14 }}>Max duration:</span>
+              <select
+                value={maxRecordSeconds}
+                disabled={isRecording}
+                onChange={(e) => setMaxRecordSeconds(Number(e.target.value))}
+                style={{ padding: "6px 10px", borderRadius: 6, border: "1px solid #cbd5e1", fontWeight: 600 }}
+              >
+                {MAX_RECORD_SECONDS_OPTIONS.map(s => (
+                  <option key={s} value={s}>{s}s</option>
+                ))}
+              </select>
+            </div>
+
+            <div style={{ borderTop: "1px solid #e2e8f0", paddingTop: 16 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+                <h4 style={{ margin: 0 }}>Recent Voice Messages ({broadcasts.length})</h4>
+                {broadcasts.length > 0 && (
+                  <button onClick={handleClearAllBroadcasts} style={{ padding: "6px 12px", background: "#fee2e2", color: "#b91c1c", border: "none", borderRadius: 6, cursor: "pointer", fontSize: 12, fontWeight: "bold", display: "flex", alignItems: "center", gap: 6 }}>
+                    <Trash2 size={14} /> Clear All ({broadcasts.length})
+                  </button>
+                )}
+              </div>
+
+              {broadcasts.length === 0 ? (
+                <p style={{ color: "#64748b", fontSize: 14 }}>No active voice messages.</p>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {broadcasts.map(b => (
+                    <div key={b.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: 12, border: "1px solid #e2e8f0", borderRadius: 8, background: "#f8fafc" }}>
+                      <div>
+                        {b.timeLabel || new Date(b.createdAt).toLocaleTimeString()} · {b.durationSec || 0}s ·{" "}
+                        <span style={{ color: "#f59e0b", fontSize: 12 }}>{formatTTL(b.expiresAt)}</span>
+                      </div>
+                      <button onClick={() => handleDeleteBroadcast(b.id)} style={{ padding: "6px 12px", background: "#ef4444", color: "white", border: "none", borderRadius: 6, cursor: "pointer", fontSize: 12, fontWeight: "bold", display: "flex", alignItems: "center", gap: 6 }}>
+                        <Trash2 size={14} /> Delete
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
+
+          {/* SECTION 2: LISTEN TO BUS */}
+          <div style={{ background: "white", padding: 32, borderRadius: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
+              <div>
+                <h3 style={{ margin: 0, display: "flex", alignItems: "center", gap: 8 }}>
+                  <Volume2 size={20} color="#8b5cf6" /> Listen to Bus
+                </h3>
+                <p style={{ color: "#64748b", fontSize: 14, margin: "4px 0 0 0" }}>
+                  Request a live 30s recording from the bus, or listen to clips uploaded from the bus menu.
+                </p>
+              </div>
+              <button 
+                onClick={handleListenToBus}
+                disabled={listeningForBus || !activeTripBusIds[audioBusId]}
+                style={{ padding: "10px 20px", background: (listeningForBus || !activeTripBusIds[audioBusId]) ? "#cbd5e1" : "#8b5cf6", color: "white", border: "none", borderRadius: 8, cursor: (listeningForBus || !activeTripBusIds[audioBusId]) ? "not-allowed" : "pointer", fontWeight: "bold", display: "flex", alignItems: "center", gap: 8 }}
+              >
+                🎧 {listeningForBus ? "Listening..." : "Request Recording"}
+              </button>
+            </div>
+
+            {!activeTripBusIds[audioBusId] && (
+              <div style={{ background: "#fef3c7", border: "1px solid #f59e0b", color: "#b45309", padding: "10px 16px", borderRadius: 8, marginTop: 16, fontWeight: 600 }}>
+                ⚠ Trip is not started on {getBusName(audioBusId)} ({audioBusId}). Start a trip first to request a recording.
+              </div>
+            )}
+
+            <div style={{ marginTop: 24, borderTop: "1px solid #e2e8f0", paddingTop: 16 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+                <h4 style={{ margin: 0 }}>Recordings ({voiceRequests.length})</h4>
+                {voiceRequests.length > 0 && (
+                  <button onClick={handleClearAllVoice} style={{ padding: "6px 12px", background: "#fee2e2", color: "#b91c1c", border: "none", borderRadius: 6, cursor: "pointer", fontSize: 12, fontWeight: "bold", display: "flex", alignItems: "center", gap: 6 }}>
+                    <Trash2 size={14} /> Clear All ({voiceRequests.length})
+                  </button>
+                )}
+              </div>
+
+              {voiceRequests.length === 0 ? (
+                <p style={{ color: "#64748b", fontSize: 14 }}>No recordings yet. Click "Request Recording" to ask the bus to record 30s.</p>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  {voiceRequests.map((v) => (
+                    <div key={v.id} style={{ padding: 16, border: "1px solid #e2e8f0", borderRadius: 8, background: "#f8fafc" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                        <strong>Recording from {getBusName(v.busId)}</strong>
+                        <span style={{ color: "#64748b", fontSize: 14 }}>{new Date(v.uploadedAt).toLocaleString()} · {v.durationSeconds}s</span>
+                      </div>
+                      {voiceUrls[v.id] && (
+                        <audio controls src={voiceUrls[v.id]} style={{ width: "100%" }} />
+                      )}
+                      {voiceUrls[v.id] && (
+                        <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                          <button 
+                            onClick={() => {
+                              const a = document.createElement("a");
+                              a.href = voiceUrls[v.id];
+                              a.download = `${getBusName(v.busId)}_${v.id}.mp3`;
+                              a.click();
+                            }}
+                            style={{ padding: "6px 12px", background: "#3b82f6", color: "white", border: "none", borderRadius: 6, cursor: "pointer", fontSize: 12, fontWeight: "bold" }}
+                          >
+                            ⬇ Download
+                          </button>
+                          <button 
+                            onClick={() => handleDeleteVoice(v.id)}
+                            style={{ padding: "6px 12px", background: "#ef4444", color: "white", border: "none", borderRadius: 6, cursor: "pointer", fontSize: 12, fontWeight: "bold" }}
+                          >
+                            🗑 Delete
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
         </div>
       )}
 
@@ -1106,18 +1225,12 @@ function PhotoGallery({ selectedBusId, busName }: { selectedBusId: string, busNa
       const res = await fetch(`http://localhost:5000/api/trips/photo/${photoId}`, { method: "DELETE" });
       if (res.ok) {
         toast.success("Photo deleted", { id: loadingToast });
-        setImageUrls(prev => {
-          const copy = { ...prev };
-          delete copy[photoId];
-          return copy;
-        });
-        if (currentIndex >= photos.length - 1 && currentIndex > 0) {
-          setCurrentIndex(currentIndex - 1);
-        }
+        setImageUrls(prev => { const copy = { ...prev }; delete copy[photoId]; return copy; });
+        if (currentIndex >= photos.length - 1 && currentIndex > 0) setCurrentIndex(currentIndex - 1);
       } else {
         toast.error("Failed to delete photo", { id: loadingToast });
       }
-    } catch (err) {
+    } catch {
       toast.error("Network error", { id: loadingToast });
     }
   };
@@ -1159,25 +1272,16 @@ function PhotoGallery({ selectedBusId, busName }: { selectedBusId: string, busNa
 
     const loadingToast = toast.loading(`Deleting ${photos.length} photos...`);
     let failed = 0;
-
     for (const photo of photos) {
       try {
         const res = await fetch(`http://localhost:5000/api/trips/photo/${photo.id}`, { method: "DELETE" });
         if (!res.ok) failed++;
-      } catch {
-        failed++;
-      }
+      } catch { failed++; }
     }
+    if (failed === 0) toast.success(`All ${photos.length} photos deleted`, { id: loadingToast });
+    else toast.error(`${failed} photos failed to delete`, { id: loadingToast });
 
-    if (failed === 0) {
-      toast.success(`All ${photos.length} photos deleted`, { id: loadingToast });
-    } else {
-      toast.error(`${failed} photos failed to delete`, { id: loadingToast });
-    }
-
-    setPhotos([]);
-    setCurrentIndex(0);
-    setImageUrls({});
+    setPhotos([]); setCurrentIndex(0); setImageUrls({});
   };
 
   const handleReset = () => {
@@ -1215,23 +1319,19 @@ function PhotoGallery({ selectedBusId, busName }: { selectedBusId: string, busNa
         ) : (
           <div style={{ height: 300, display: "flex", alignItems: "center", justifyContent: "center", color: "#64748b" }}>Loading image...</div>
         )}
-
         <div style={{ position: "absolute", top: 24, right: 24, background: "rgba(0,0,0,0.6)", color: "white", padding: "4px 12px", borderRadius: 8, fontSize: 14, fontWeight: "bold" }}>
           {currentIndex + 1} / {photos.length}
         </div>
-
         {currentIndex > 0 && (
           <button onClick={goPrev} style={{ position: "absolute", left: 16, top: "50%", transform: "translateY(-50%)", background: "rgba(0,0,0,0.5)", color: "white", border: "none", borderRadius: "50%", width: 44, height: 44, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center" }}>
             <ChevronLeft size={28} />
           </button>
         )}
-
         {currentIndex < photos.length - 1 && (
           <button onClick={goNext} style={{ position: "absolute", right: 16, top: "50%", transform: "translateY(-50%)", background: "rgba(0,0,0,0.5)", color: "white", border: "none", borderRadius: "50%", width: 44, height: 44, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center" }}>
             <ChevronRight size={28} />
           </button>
         )}
-
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 16 }}>
           <div style={{ fontSize: 14, color: "#64748b" }}>
             <strong>Captured:</strong> {new Date(current.uploadedAt).toLocaleString()}

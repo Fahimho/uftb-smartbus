@@ -20,29 +20,31 @@
 #include "Diag.h"
 #include "Buzzer.h"
 #include "UiPolicy.h"
+#include "AudioOut.h"
+#include "Workers.h"
+#include <new>
 #include "esp_system.h"
 
-// --- PIN DEFINITIONS ---
 #define I2C_SDA 5
 #define I2C_SCL 6
 #define SD_CS 21
 #define GPS_RX 44
 #define GSM_RX 1
 #define GSM_TX 2
+#define SPK_LRC  3
+#define SPK_BCLK 4
+#define SPK_DIN  43
 
-// --- AUDIO PIN DEFINITIONS ---
 #define I2S_PDM_CLK 42
 #define I2S_PDM_DATA 41
 #define SAMPLE_RATE 16000
 #define BYTES_PER_SAMPLE 2
 
-// --- CONFIGURATION ---
-const char* BACKEND_URL = "http://192.168.0.102:5000";
+const char* BACKEND_URL = "http://192.168.0.104:5000";
 const char* MQTT_SERVER = "nf9aa1f2.ala.asia-southeast1.emqxsl.com";
 String BUS_ID = "UNASSIGNED";
 Preferences preferences;
 
-// --- HARDWARE ---
 Adafruit_SSD1306 display(128, 64, &Wire, -1);
 ResourceManager resMgr;
 RFIDManager rfid(UINT8_MAX, resMgr);
@@ -52,28 +54,24 @@ Buzzer buzzer(resMgr);
 NetworkManager net("", "", BACKEND_URL, MQTT_SERVER);
 GPSManager gps(GPS_RX, -1);
 CameraManager camera;
-Sim800Manager gsm(GSM_RX, GSM_TX);
+Sim800Manager gsm(GSM_RX, GSM_TX, &resMgr);
+AudioOut speaker(SPK_BCLK, SPK_LRC, SPK_DIN);
+Workers workers(net, gsm, sd, speaker);
 
 bool oledOk = false;
 unsigned long lastOledActivity = 0;
 const unsigned long OLED_TIMEOUT_MS = 20000;
-volatile bool oledAwake = true;   // written by the UI (loop task), read by the input task
+volatile bool oledAwake = true;
 unsigned long oledRestoreTime = 0;
 bool oledShowingTemp = false;
-// true while the startup/"home" screen (bus id + IP) is on the display. The first navigation press
-// only dismisses it to the main menu; it must never navigate or select.
 bool homeVisible = false;
 
-// ---- OLED access goes through the shared I2C mutex ----------------------------------
-// The OLED and the MCP23017 (buttons, buzzer, RFID chip-select) share Wire. Drawing into the
-// frame buffer needs no lock; only the bus transfers do. Bounded wait: if the bus is busy for
-// 250 ms the push is skipped (the next draw refreshes the screen).
 static uint32_t oledPushSkipped = 0;
 static void oledPush() {
     if (!oledOk) return;
     if (!resMgr.lockI2C(250)) { oledPushSkipped++; return; }
     display.display();
-    homeVisible = false;     // any screen update clears it; drawMainScreen() sets it again afterwards
+    homeVisible = false;
     resMgr.unlockI2C();
 }
 static void oledCmd(uint8_t c) {
@@ -83,36 +81,42 @@ static void oledCmd(uint8_t c) {
     resMgr.unlockI2C();
 }
 
-// Beeps and the emergency alarm are owned by Buzzer (Buzzer.h): single owner of MCP GPA4.
-
-// --- MQTT / EVENT STATE ---
-volatile bool hasNewMqttRequest = false;
-String mqttRequestMessage = "";
-volatile bool hasCameraRequest = false;
-String cameraRequestId = "";
-volatile bool hasAudioRequest = false;
-volatile bool hasAdminCallRequest = false;
-String adminCallNumber = "";
-
-// --- EMERGENCY STATE ---
-unsigned long emergencyHoldStart = 0;
-bool emergencyHoldActive = false;
-bool emergencyTriggered = false;
-
 // --- AUDIO STATE ---
 enum AudioState { AUDIO_IDLE, AUDIO_RECORDING, AUDIO_UPLOADING };
 AudioState audioState = AUDIO_IDLE;
+volatile bool micBusy = false;
 int16_t* audioBuffer = nullptr;
 size_t samplesCaptured = 0;
 unsigned long audioStateStart = 0;
 unsigned long lastOledProgressUpdate = 0;
 int RECORD_SECONDS = 30;
+int speakerVolume = 80;
+
+// --- VOICE INBOX (max 2 slots, FIFO) ---
+struct VoiceSlot {
+    bool     valid = false;
+    String   id = "";
+    String   url = "";
+    uint32_t durationSec = 0;     // NEW
+    String   timeLabel = "";      // NEW: e.g. "2:36A"
+    uint32_t receivedAtEpoch = 0;
+    uint32_t receivedAtMs = 0;
+    bool     viaEpoch = false;
+};
+VoiceSlot voiceSlots[2];
+
+static const uint32_t VOICE_TTL_MS = 2UL * 60UL * 60UL * 1000UL;
+static const int VOICE_DELETE_ALL = 0;
+static const int VOICE_DELETE_1 = 1;
+static const int VOICE_DELETE_2 = 2;
 
 // --- MENU STATE ---
 enum MenuScreen {
   SCREEN_MAIN, SCREEN_VOICE, SCREEN_TRIPS, SCREEN_PASSENGERS,
   SCREEN_SETTINGS, SCREEN_ADJUST_BRIGHTNESS, SCREEN_ADJUST_REC_DUR,
-  SCREEN_CONFIRM_CLEAR, SCREEN_BUS_INFO
+  SCREEN_CONFIRM_CLEAR, SCREEN_BUS_INFO,
+  SCREEN_VOICE_INBOX, SCREEN_VOICE_DELETE_MENU, SCREEN_VOICE_CONFIRM,
+  SCREEN_VOICE_PLAYING, SCREEN_VOICE_VOLUME
 };
 MenuScreen currentScreen = SCREEN_MAIN;
 int menuCursor = 0;
@@ -120,15 +124,15 @@ int menuScroll = 0;
 int brightnessValue = 128;
 int pendingBrightness = 128;
 int pendingRecDur = 30;
+int pendingVolume = 80;
+int deleteChoice = 0;
+int playingSlotIdx = -1;
 String recentNames[10];
 int recentNamesCount = 0;
 bool tripActive = false;
 
-// --- FREERTOS QUEUE ---
-// ButtonEvent (UP/DOWN/SELECT/SELECT_LONG/WAKE/EMERGENCY) is defined in InputManager.h.
 QueueHandle_t buttonQueue = NULL;
 
-// --- HELPER ---
 int getCenterX(String text, int textSize) {
     int charWidth = 6 * textSize;
     return (128 - (text.length() * charWidth)) / 2;
@@ -143,7 +147,6 @@ void sleepOled();
 void registerActivity();
 void startBeeps(int count, int duration, int gap);
 void initPDM();
-bool uploadAudioToBackend(uint8_t* data, size_t length);
 void startAudioRecording();
 void updateAudioRecording();
 void drawCurrentScreen();
@@ -153,11 +156,19 @@ void apiStartTrip();
 void apiEndTrip();
 void saveBrightness(int val);
 void saveRecDur(int val);
+void saveVolume(int val);
 void clearAllData();
+void voicePushSlot(const String& id, const String& url, uint32_t dur, const String& timeLabel);
+void voiceRemoveSlot(int idx);
+void voiceRemoveById(const String& id);
+void voiceClearAll();
+void voicePruneExpired();
+void voiceSaveNVS();
+void voiceLoadNVS();
+int  voiceCount();
+void startVoicePlayback(int idx);
+void stopVoicePlayback();
 
-// Button polling/debouncing lives in InputManager (InputTask, Core 0).
-
-// --- OLED DRAWING ---
 void drawMainScreen() {
     if (!oledOk) return;
     display.clearDisplay();
@@ -192,7 +203,6 @@ void drawMenu(String title, String items[], int count) {
         int idx = menuScroll + i;
         if (idx >= count) break;
         int y = 16 + (i * 8);
-
         if (idx == menuCursor) {
             display.fillRect(0, y, 128, 8, SSD1306_WHITE);
             display.setTextColor(SSD1306_BLACK);
@@ -227,27 +237,154 @@ void wakeOled() {
     lastOledActivity = millis();
     drawMainScreen();
 }
-
 void sleepOled() {
     if (!oledOk) return;
-    inputs.setDisplayAwake(false);   // first: a press from now on is a wake-only press
+    inputs.setDisplayAwake(false);
     oledCmd(SSD1306_DISPLAYOFF);
     oledAwake = false;
 }
-
 void registerActivity() {
     lastOledActivity = millis();
     if (!oledAwake) wakeOled();
 }
-
-// --- BEEP / ALARM (see Buzzer.cpp) ---
-// Thin wrapper kept so existing call sites are unchanged. Rejected (ignored) while an emergency
-// alarm is running.
 void startBeeps(int count, int duration, int gap) {
     buzzer.beep((uint8_t)count, (uint16_t)duration, (uint16_t)gap);
 }
 
-// --- AUDIO LOGIC ---
+// --- VOICE INBOX FIFO + NVS ---
+int voiceCount() {
+    return (voiceSlots[0].valid ? 1 : 0) + (voiceSlots[1].valid ? 1 : 0);
+}
+
+void voiceSaveNVS() {
+    preferences.begin("smartbus", false);
+    preferences.putInt("vCount", voiceCount());
+    preferences.putBool("v0Valid", voiceSlots[0].valid);
+    preferences.putString("v0Id", voiceSlots[0].id);
+    preferences.putString("v0Url", voiceSlots[0].url);
+    preferences.putUInt("v0Dur", voiceSlots[0].durationSec);
+    preferences.putString("v0Time", voiceSlots[0].timeLabel);
+    preferences.putULong("v0Epoch", voiceSlots[0].receivedAtEpoch);
+    preferences.putULong("v0Ms", voiceSlots[0].receivedAtMs);
+    preferences.putBool("v0ViaEpoch", voiceSlots[0].viaEpoch);
+    preferences.putBool("v1Valid", voiceSlots[1].valid);
+    preferences.putString("v1Id", voiceSlots[1].id);
+    preferences.putString("v1Url", voiceSlots[1].url);
+    preferences.putUInt("v1Dur", voiceSlots[1].durationSec);
+    preferences.putString("v1Time", voiceSlots[1].timeLabel);
+    preferences.putULong("v1Epoch", voiceSlots[1].receivedAtEpoch);
+    preferences.putULong("v1Ms", voiceSlots[1].receivedAtMs);
+    preferences.putBool("v1ViaEpoch", voiceSlots[1].viaEpoch);
+    preferences.end();
+}
+
+void voiceLoadNVS() {
+    preferences.begin("smartbus", true);
+    voiceSlots[0].valid = preferences.getBool("v0Valid", false);
+    voiceSlots[0].id = preferences.getString("v0Id", "");
+    voiceSlots[0].url = preferences.getString("v0Url", "");
+    voiceSlots[0].durationSec = preferences.getUInt("v0Dur", 0);
+    voiceSlots[0].timeLabel = preferences.getString("v0Time", "");
+    voiceSlots[0].receivedAtEpoch = preferences.getULong("v0Epoch", 0);
+    voiceSlots[0].receivedAtMs = preferences.getULong("v0Ms", 0);
+    voiceSlots[0].viaEpoch = preferences.getBool("v0ViaEpoch", false);
+    voiceSlots[1].valid = preferences.getBool("v1Valid", false);
+    voiceSlots[1].id = preferences.getString("v1Id", "");
+    voiceSlots[1].url = preferences.getString("v1Url", "");
+    voiceSlots[1].durationSec = preferences.getUInt("v1Dur", 0);
+    voiceSlots[1].timeLabel = preferences.getString("v1Time", "");
+    voiceSlots[1].receivedAtEpoch = preferences.getULong("v1Epoch", 0);
+    voiceSlots[1].receivedAtMs = preferences.getULong("v1Ms", 0);
+    voiceSlots[1].viaEpoch = preferences.getBool("v1ViaEpoch", false);
+    preferences.end();
+    voicePruneExpired();
+}
+
+void voicePruneExpired() {
+    unsigned long nowMs = millis();
+    bool changed = false;
+    for (int i = 0; i < 2; i++) {
+        if (!voiceSlots[i].valid) continue;
+        bool expired = false;
+        if (voiceSlots[i].viaEpoch) {
+            if (voiceSlots[i].receivedAtEpoch > 0) {
+                // fallback to millis
+            }
+        }
+        if (nowMs - voiceSlots[i].receivedAtMs > VOICE_TTL_MS) expired = true;
+        if (expired) {
+            voiceSlots[i].valid = false;
+            changed = true;
+        }
+    }
+    if (changed) {
+        if (!voiceSlots[0].valid && voiceSlots[1].valid) {
+            voiceSlots[0] = voiceSlots[1];
+            voiceSlots[1].valid = false;
+        }
+        voiceSaveNVS();
+    }
+}
+
+void voicePushSlot(const String& id, const String& url, uint32_t dur, const String& timeLabel) {
+    voiceSlots[1] = voiceSlots[0];
+    voiceSlots[0].valid = true;
+    voiceSlots[0].id = id;
+    voiceSlots[0].url = url;
+    voiceSlots[0].durationSec = dur;
+    voiceSlots[0].timeLabel = timeLabel;
+    voiceSlots[0].receivedAtMs = millis();
+    voiceSlots[0].receivedAtEpoch = 0;
+    voiceSlots[0].viaEpoch = false;
+    voiceSaveNVS();
+}
+
+void voiceRemoveSlot(int idx) {
+    if (idx < 0 || idx >= 2) return;
+    if (idx == 0) {
+        voiceSlots[0] = voiceSlots[1];
+        voiceSlots[1].valid = false;
+    } else {
+        voiceSlots[1].valid = false;
+    }
+    voiceSaveNVS();
+}
+
+void voiceRemoveById(const String& id) {
+    if (voiceSlots[0].valid && voiceSlots[0].id == id) { voiceRemoveSlot(0); return; }
+    if (voiceSlots[1].valid && voiceSlots[1].id == id) { voiceRemoveSlot(1); return; }
+}
+
+void voiceClearAll() {
+    voiceSlots[0].valid = false;
+    voiceSlots[1].valid = false;
+    voiceSaveNVS();
+}
+
+void startVoicePlayback(int idx) {
+    if (idx < 0 || idx >= 2 || !voiceSlots[idx].valid) {
+        showTempMessage("EMPTY SLOT", "", 1500);
+        return;
+    }
+    if (micBusy) { showTempMessage("MIC BUSY", "", 1500); return; }
+    if (speaker.isPlaying()) { showTempMessage("SPEAKER BUSY", "", 1500); return; }
+    if (!workers.enqueuePlayFetch(voiceSlots[idx].id.c_str(), voiceSlots[idx].url.c_str())) {
+        showTempMessage("PLAY FAILED", "Worker busy", 2000);
+        return;
+    }
+    playingSlotIdx = idx;
+    currentScreen = SCREEN_VOICE_PLAYING;
+    drawCurrentScreen();
+    startBeeps(1, 60, 0);
+}
+
+void stopVoicePlayback() {
+    speaker.stop();
+    startBeeps(1, 60, 0);
+    playingSlotIdx = -1;
+}
+
+// --- AUDIO RECORDING ---
 void initPDM() {
     i2s_config_t cfg = {
         .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX | I2S_MODE_PDM),
@@ -272,19 +409,10 @@ void initPDM() {
     i2s_set_pin(I2S_NUM_0, &pins);
 }
 
-bool uploadAudioToBackend(uint8_t* data, size_t length) {
-    HTTPClient http;
-    String url = String(BACKEND_URL) + "/api/trips/voice/upload?busId=" + BUS_ID + "&sampleRate=" + String(SAMPLE_RATE);
-    http.begin(url);
-    http.addHeader("Content-Type", "application/octet-stream");
-    http.setTimeout(20000);
-    int code = http.POST(data, length);
-    http.end();
-    return (code >= 200 && code < 300);
-}
-
 void startAudioRecording() {
     if (audioState != AUDIO_IDLE) return;
+    if (speaker.isPlaying()) { showTempMessage("SPEAKER BUSY", "Try again", 2000); return; }
+    if (workers.voiceUploadBusy()) { showTempMessage("UPLOADING", "Previous audio", 2000); return; }
     size_t totalBytes = SAMPLE_RATE * RECORD_SECONDS * BYTES_PER_SAMPLE;
     audioBuffer = (int16_t*)ps_malloc(totalBytes);
     if (!audioBuffer) {
@@ -292,6 +420,7 @@ void startAudioRecording() {
         return;
     }
     samplesCaptured = 0;
+    micBusy = true;
     audioState = AUDIO_RECORDING;
     audioStateStart = millis();
     lastOledProgressUpdate = millis();
@@ -306,7 +435,7 @@ void updateAudioRecording() {
         size_t totalSamples = SAMPLE_RATE * RECORD_SECONDS;
         size_t bytesToRead = (totalSamples - samplesCaptured) * BYTES_PER_SAMPLE;
         if (bytesToRead > 2048) bytesToRead = 2048;
-        i2s_read(I2S_NUM_0, (void*)((uint8_t*)audioBuffer + samplesCaptured * BYTES_PER_SAMPLE), bytesToRead, &bytesRead, portMAX_DELAY);
+        i2s_read(I2S_NUM_0, (void*)((uint8_t*)audioBuffer + samplesCaptured * BYTES_PER_SAMPLE), bytesToRead, &bytesRead, pdMS_TO_TICKS(250));
         samplesCaptured += (bytesRead / BYTES_PER_SAMPLE);
 
         if (now - lastOledProgressUpdate > 1000) {
@@ -321,7 +450,7 @@ void updateAudioRecording() {
             oledPush();
         }
 
-        if (samplesCaptured >= totalSamples || (now - audioStateStart > RECORD_SECONDS * 1000 + 3000)) {
+        if (samplesCaptured >= totalSamples || (now - audioStateStart > (unsigned long)(RECORD_SECONDS * 1000 + 3000))) {
             audioState = AUDIO_UPLOADING;
             display.clearDisplay();
             display.println("UPLOADING...");
@@ -329,11 +458,19 @@ void updateAudioRecording() {
         }
     }
     else if (audioState == AUDIO_UPLOADING) {
-        bool success = uploadAudioToBackend((uint8_t*)audioBuffer, SAMPLE_RATE * RECORD_SECONDS * BYTES_PER_SAMPLE);
-        showTempMessage(success ? "AUDIO SENT!" : "UPLOAD FAILED", "", 3000);
-        audioState = AUDIO_IDLE;
-        free(audioBuffer);
+        size_t bytes = samplesCaptured * BYTES_PER_SAMPLE;
+        if (bytes == 0) {
+            showTempMessage("NO AUDIO", "Mic gave no data", 3000);
+            free(audioBuffer);
+        } else if (workers.enqueueVoiceUpload(audioBuffer, bytes, SAMPLE_RATE, BUS_ID.c_str())) {
+            showTempMessage("SENDING AUDIO", "Saving + upload", 2000);
+        } else {
+            showTempMessage("UPLOAD FAILED", "Network task busy", 3000);
+            free(audioBuffer);
+        }
         audioBuffer = nullptr;
+        audioState = AUDIO_IDLE;
+        micBusy = false;
     }
 }
 
@@ -346,16 +483,19 @@ void apiStartTrip() {
     String payload = "{\"busId\":\"" + BUS_ID + "\",\"operatorUid\":\"operator-bus\"}";
     int code = http.POST(payload);
     http.end();
-
     if (code == 201) {
         tripActive = true;
         showTempMessage("TRIP STARTED", "Success", 2000);
         startBeeps(1, 200, 100);
+    } else if (code == 400) {
+        tripActive = true;
+        workers.requestTripStateSync();
+        showTempMessage("ALREADY STARTED", "Synced with server", 2000);
+        startBeeps(1, 150, 80);
     } else {
         showTempMessage("FAILED", "Code: " + String(code), 2000);
     }
 }
-
 void apiEndTrip() {
     HTTPClient http;
     String url = String(BACKEND_URL) + "/api/trips/end";
@@ -364,17 +504,21 @@ void apiEndTrip() {
     String payload = "{\"busId\":\"" + BUS_ID + "\"}";
     int code = http.POST(payload);
     http.end();
-
     if (code == 200) {
         tripActive = false;
         showTempMessage("TRIP ENDED", "Success", 2000);
         startBeeps(2, 100, 100);
+    } else if (code == 400) {
+        tripActive = false;
+        workers.requestTripStateSync();
+        showTempMessage("ALREADY ENDED", "Synced with server", 2000);
+        startBeeps(2, 100, 80);
     } else {
         showTempMessage("FAILED", "Code: " + String(code), 2000);
     }
 }
 
-// --- SETTINGS LOGIC ---
+// --- SETTINGS ---
 void saveBrightness(int val) {
     preferences.begin("smartbus", false);
     preferences.putInt("brightness", val);
@@ -383,14 +527,21 @@ void saveBrightness(int val) {
     oledCmd(SSD1306_SETCONTRAST);
     oledCmd(val);
 }
-
 void saveRecDur(int val) {
     preferences.begin("smartbus", false);
     preferences.putInt("recDuration", val);
     preferences.end();
     RECORD_SECONDS = val;
 }
-
+void saveVolume(int val) {
+    if (val < 0) val = 0;
+    if (val > 100) val = 100;
+    speakerVolume = val;
+    speaker.setVolume((uint8_t)val);
+    preferences.begin("smartbus", false);
+    preferences.putInt("spkVolume", val);
+    preferences.end();
+}
 void clearAllData() {
     preferences.begin("smartbus", false);
     preferences.clear();
@@ -421,8 +572,125 @@ void drawCurrentScreen() {
         oledPush();
     }
     else if (currentScreen == SCREEN_VOICE) {
-        String items[] = {"1. Record New", "2. Back"};
-        drawMenu("VOICE MESSAGES", items, 2);
+        char inboxLabel[24];
+        snprintf(inboxLabel, sizeof(inboxLabel), "2. Voice Inbox (%d/2)", voiceCount());
+        String items[] = {"1. Record New", String(inboxLabel), "3. Speaker Test", "4. Volume", "5. Back"};
+        drawMenu("VOICE MESSAGES", items, 5);
+    }
+           else if (currentScreen == SCREEN_VOICE_INBOX) {
+        char title[32];
+        snprintf(title, sizeof(title), "VOICE INBOX (%d/2)", voiceCount());
+        display.clearDisplay();
+        display.setTextSize(1);
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(2, 0);
+        display.print(title);
+
+        String lines[3];
+        for (int i = 0; i < 2; i++) {
+            if (voiceSlots[i].valid) {
+                char l[24];
+                const char* t = voiceSlots[i].timeLabel.length() ? voiceSlots[i].timeLabel.c_str() : "--:--";
+                snprintf(l, sizeof(l), "#%d %s %us", i + 1, t, (unsigned)voiceSlots[i].durationSec);
+                lines[i] = String(l);
+            } else {
+                lines[i] = "#" + String(i + 1) + " (empty)";
+            }
+        }
+        lines[2] = "-- Delete --";
+
+        // Rows: 3 lines, each 8px tall, with 4px gap between rows
+        // y positions: 12, 24, 36  (12px pitch: 8px text + 4px gap)
+        // Highlight = exactly 8px tall at the same y as the text
+        for (int i = 0; i < 3; i++) {
+            int cellY = 16 + i * 12;
+            if (i == menuCursor) {
+                display.fillRect(0, cellY, 128, 8, SSD1306_WHITE);   // exact 8px tall
+                display.setTextColor(SSD1306_BLACK);
+            } else {
+                display.setTextColor(SSD1306_WHITE);
+            }
+            display.setCursor(4, cellY);            // baseline inside the 8px cell
+            display.print(lines[i]);
+        }
+        display.setTextColor(SSD1306_WHITE);
+        display.setCursor(2, 54);                   // footer with 14px gap after row 3
+        display.print("SEL:Play LONG:Back");
+        oledPush();
+    }
+    else if (currentScreen == SCREEN_VOICE_DELETE_MENU) {
+        String items[3];
+        int n = 0;
+        items[n++] = "Delete All";
+        if (voiceSlots[0].valid) items[n++] = "Delete #1";
+        if (voiceSlots[1].valid) items[n++] = "Delete #2";
+        if (n == 1) {
+            showTempMessage("NO VOICES", "Nothing to delete", 2000);
+            currentScreen = SCREEN_VOICE_INBOX;
+            menuCursor = 0;
+            drawCurrentScreen();
+            return;
+        }
+        drawMenu("DELETE VOICE", items, n);
+    }
+    else if (currentScreen == SCREEN_VOICE_CONFIRM) {
+        display.clearDisplay();
+        display.setCursor(0, 0);
+        if (deleteChoice == VOICE_DELETE_ALL) {
+            display.println("DELETE ALL?");
+            display.println("2 slots on device");
+            display.println("+ server");
+        } else {
+            display.print("DELETE #");
+            display.println(deleteChoice);
+            if (voiceSlots[deleteChoice - 1].valid) {
+                display.print("Arr ");
+                display.print(voiceSlots[deleteChoice - 1].timeLabel);
+                display.print(" ");
+                display.print(voiceSlots[deleteChoice - 1].durationSec);
+                display.println("s");
+            }
+        }
+        display.println("");
+        display.println("SELECT: Yes");
+        display.println("LONG:   No");
+        oledPush();
+    }
+    else if (currentScreen == SCREEN_VOICE_PLAYING) {
+        display.clearDisplay();
+        display.setCursor(0, 0);
+        display.print("PLAYING #");
+        display.println(playingSlotIdx + 1);
+        if (playingSlotIdx >= 0 && playingSlotIdx < 2 && voiceSlots[playingSlotIdx].valid) {
+            display.print(voiceSlots[playingSlotIdx].timeLabel);
+            display.print(" ");
+            display.print(voiceSlots[playingSlotIdx].durationSec);
+            display.println("s");
+        } else {
+            display.println("");
+        }
+        int pct = speaker.getProgress();
+        int bars = (pct * 16) / 100;
+        for (int i = 0; i < 16; i++) display.print(i < bars ? "#" : "-");
+        display.print(" ");
+        display.print(pct);
+        display.println("%");
+        display.setCursor(0, 48);
+        display.println("SELECT: Stop");
+        display.println("LONG:   Back");
+        oledPush();
+    }
+    else if (currentScreen == SCREEN_VOICE_VOLUME) {
+        display.clearDisplay();
+        display.setCursor(0, 0);
+        display.println("Volume");
+        display.setCursor(0, 20);
+        display.print("< ");
+        display.print(pendingVolume);
+        display.println("% >");
+        display.setCursor(0, 56);
+        display.println("SELECT to Save");
+        oledPush();
     }
     else if (currentScreen == SCREEN_TRIPS) {
         String items[] = {tripActive ? "1. End Trip" : "1. Start Trip", "2. Passenger List", "3. Back"};
@@ -435,9 +703,7 @@ void drawCurrentScreen() {
         if (recentNamesCount == 0) {
             display.println("No scans yet.");
         } else {
-            for (int i = 0; i < recentNamesCount && i < 5; i++) {
-                display.println(recentNames[i]);
-            }
+            for (int i = 0; i < recentNamesCount && i < 5; i++) display.println(recentNames[i]);
         }
         display.setCursor(0, 56);
         display.println("[SELECT to Back]");
@@ -452,9 +718,7 @@ void drawCurrentScreen() {
         display.setCursor(0, 0);
         display.println("Brightness");
         display.setCursor(0, 20);
-        display.print("< ");
-        display.print(pendingBrightness);
-        display.println(" >");
+        display.print("< "); display.print(pendingBrightness); display.println(" >");
         display.setCursor(0, 56);
         display.println("SELECT to Save");
         oledPush();
@@ -466,9 +730,7 @@ void drawCurrentScreen() {
         display.setCursor(0, 0);
         display.println("Rec Duration");
         display.setCursor(0, 20);
-        display.print("< ");
-        display.print(pendingRecDur);
-        display.println("s >");
+        display.print("< "); display.print(pendingRecDur); display.println("s >");
         display.setCursor(0, 56);
         display.println("SELECT to Save");
         oledPush();
@@ -487,19 +749,18 @@ void drawCurrentScreen() {
     }
 }
 
-// --- BUTTON HANDLER ---
-// CHANGED: BTN_SELECT now does the short-press action directly.
-//          BTN_SELECT_LONG handles the "back to main" behavior.
-//          BTN_SELECT_RELEASE is a no-op (state is reset in buttonTask).
-//          The old selectWasPressed/selectPressStart logic is gone.
-// Emergency sequence. Triggered by BTN_EMERGENCY, which the input task produces after a debounced,
-// CONTINUOUS 3 s hold (one event per hold; release re-arms). It does not depend on the OLED state.
-// NOTE (Phase 2): the HTTP + GSM parts below still block loop(); the detection no longer does.
+// --- EMERGENCY ---
 void handleEmergency() {
     Diag::crumb("emergency: start");
-    // Alarm FIRST: it runs in its own task, so it is not delayed by the HTTP/GSM calls below and
-    // is not affected by releasing the emergency button.
     buzzer.startEmergency();
+    speaker.stop();
+    if (audioState == AUDIO_RECORDING || audioState == AUDIO_UPLOADING) {
+        if (audioBuffer) { free(audioBuffer); audioBuffer = nullptr; }
+        audioState = AUDIO_IDLE;
+        micBusy = false;
+        Serial.println("[EMERGENCY] recording aborted");
+    }
+    playingSlotIdx = -1;
 
     if (oledOk) {
         registerActivity();
@@ -516,21 +777,15 @@ void handleEmergency() {
     String latStr = fix ? String(gps.getLat(), 6) : "0.0";
     String lngStr = fix ? String(gps.getLng(), 6) : "0.0";
     if (!fix) Serial.println("[EMERGENCY] no valid GPS fix: location unknown");
-    String eventId = "";
-    if (net.isConnected()) {
-        Diag::crumb("emergency: backend");
-        eventId = net.postEmergency(BUS_ID, latStr.toDouble(), lngStr.toDouble());
-    }
-    Diag::crumb("emergency: gsm");
-    gsm.triggerEmergency(BUS_ID, latStr, lngStr);
-    if (eventId != "") {
-        net.postAlertStatus(eventId, "delivered");
-    }
-    Diag::crumb("emergency: done");
 
-    // Anything pressed while the sequence was blocking is stale: discard it (also prevents a
-    // duplicate emergency from a hold that straddled the blocking period).
-    if (buttonQueue != NULL) xQueueReset(buttonQueue);
+    if (workers.enqueueEmergency(BUS_ID.c_str(), latStr.c_str(), lngStr.c_str())) {
+        Diag::crumb("emergency: queued");
+    } else if (workers.emergencyBusy()) {
+        Serial.println("[EMERGENCY] already being handled: duplicate trigger ignored");
+    } else {
+        Serial.println("[EMERGENCY] ERROR: could not start the SMS/call sequence (alert task unavailable)");
+        showTempMessage("ALERT NOT SENT", "Alert task off", 5000);
+    }
 }
 
 static void showMainMenu() {
@@ -542,40 +797,46 @@ static void showMainMenu() {
 }
 
 void processButtonEvent(ButtonEvent ev) {
-    // Emergency works even if the OLED failed to initialise or is asleep.
-    if (ev == BTN_EMERGENCY) {
-        handleEmergency();
-        return;
-    }
-
+    if (ev == BTN_EMERGENCY) { handleEmergency(); return; }
     if (!oledOk) return;
 
-    // First-press rules (identical for UP, DOWN and SELECT), see UiPolicy.h. The input task already
-    // replaces the normal event with BTN_WAKE when the display sleeps; classifyNavEvent() also covers
-    // the display going to sleep between the press and this handler, and the home/boot screen.
     switch (classifyNavEvent(ev, oledAwake, homeVisible)) {
-        case PRESS_WAKE_TO_MENU:
-            wakeOled();
-            showMainMenu();
-            return;
-        case PRESS_DISMISS_HOME:
-            showMainMenu();
-            return;
-        case PRESS_IGNORE:
-            return;
-        case PRESS_NORMAL:
-            break;
+        case PRESS_WAKE_TO_MENU: wakeOled(); showMainMenu(); return;
+        case PRESS_DISMISS_HOME: showMainMenu(); return;
+        case PRESS_IGNORE: return;
+        case PRESS_NORMAL: break;
     }
 
-    registerActivity();          // every handled press restarts the 20 s inactivity timer
+    registerActivity();
 
+    // ---- SELECT LONG ----
     if (ev == BTN_SELECT_LONG) {
-        // Long-press = go back to main (except on main itself, or while adjusting
-        // a numeric value, where long-press is intentionally inert to avoid losing
-        // the pending value).
+        if (currentScreen == SCREEN_VOICE_CONFIRM) {
+            startBeeps(1, 80, 0);
+            currentScreen = SCREEN_VOICE_DELETE_MENU;
+            menuCursor = 0;
+            drawCurrentScreen();
+            return;
+        }
+        if (currentScreen == SCREEN_VOICE_PLAYING) {
+            stopVoicePlayback();
+            currentScreen = SCREEN_VOICE_INBOX;
+            menuCursor = 0;
+            drawCurrentScreen();
+            return;
+        }
         if (currentScreen != SCREEN_MAIN &&
             currentScreen != SCREEN_ADJUST_BRIGHTNESS &&
-            currentScreen != SCREEN_ADJUST_REC_DUR) {
+            currentScreen != SCREEN_ADJUST_REC_DUR &&
+            currentScreen != SCREEN_VOICE_VOLUME &&
+            currentScreen != SCREEN_CONFIRM_CLEAR) {
+            if (currentScreen == SCREEN_VOICE_INBOX || currentScreen == SCREEN_VOICE_DELETE_MENU) {
+                currentScreen = SCREEN_VOICE;
+                menuCursor = 0;
+                drawCurrentScreen();
+                startBeeps(1, 100, 50);
+                return;
+            }
             currentScreen = SCREEN_MAIN;
             menuCursor = 0;
             drawCurrentScreen();
@@ -584,6 +845,7 @@ void processButtonEvent(ButtonEvent ev) {
         return;
     }
 
+    // ---- UP ----
     if (ev == BTN_UP) {
         if (currentScreen == SCREEN_ADJUST_BRIGHTNESS) {
             pendingBrightness = min(255, pendingBrightness + 10);
@@ -591,13 +853,19 @@ void processButtonEvent(ButtonEvent ev) {
         } else if (currentScreen == SCREEN_ADJUST_REC_DUR) {
             pendingRecDur = min(60, pendingRecDur + 5);
             drawCurrentScreen();
+        } else if (currentScreen == SCREEN_VOICE_VOLUME) {
+            pendingVolume = min(100, pendingVolume + 10);
+            drawCurrentScreen();
         } else if (currentScreen == SCREEN_PASSENGERS) {
             if (menuCursor > 0) { menuCursor--; drawCurrentScreen(); }
-        } else if (currentScreen != SCREEN_BUS_INFO && currentScreen != SCREEN_CONFIRM_CLEAR) {
+        } else if (currentScreen == SCREEN_CONFIRM_CLEAR) {
+            // only LONG wipes
+        } else if (currentScreen != SCREEN_BUS_INFO && currentScreen != SCREEN_VOICE_CONFIRM && currentScreen != SCREEN_VOICE_PLAYING) {
             if (menuCursor > 0) { menuCursor--; drawCurrentScreen(); }
         }
         registerActivity();
     }
+    // ---- DOWN ----
     else if (ev == BTN_DOWN) {
         if (currentScreen == SCREEN_ADJUST_BRIGHTNESS) {
             pendingBrightness = max(0, pendingBrightness - 10);
@@ -605,86 +873,129 @@ void processButtonEvent(ButtonEvent ev) {
         } else if (currentScreen == SCREEN_ADJUST_REC_DUR) {
             pendingRecDur = max(10, pendingRecDur - 5);
             drawCurrentScreen();
+        } else if (currentScreen == SCREEN_VOICE_VOLUME) {
+            pendingVolume = max(0, pendingVolume - 10);
+            drawCurrentScreen();
         } else if (currentScreen == SCREEN_PASSENGERS) {
             if (menuCursor < recentNamesCount - 1) { menuCursor++; drawCurrentScreen(); }
-        } else if (currentScreen != SCREEN_BUS_INFO && currentScreen != SCREEN_CONFIRM_CLEAR) {
+        } else if (currentScreen != SCREEN_BUS_INFO && currentScreen != SCREEN_CONFIRM_CLEAR && currentScreen != SCREEN_VOICE_CONFIRM && currentScreen != SCREEN_VOICE_PLAYING) {
             int maxItems = 0;
             if (currentScreen == SCREEN_MAIN) maxItems = 4;
-            else if (currentScreen == SCREEN_VOICE) maxItems = 2;
+            else if (currentScreen == SCREEN_VOICE) maxItems = 5;
             else if (currentScreen == SCREEN_TRIPS) maxItems = 3;
             else if (currentScreen == SCREEN_SETTINGS) maxItems = 5;
+            else if (currentScreen == SCREEN_VOICE_INBOX) maxItems = 3;
+            else if (currentScreen == SCREEN_VOICE_DELETE_MENU) {
+                maxItems = 1 + (voiceSlots[0].valid ? 1 : 0) + (voiceSlots[1].valid ? 1 : 0);
+            }
             if (menuCursor < maxItems - 1) { menuCursor++; drawCurrentScreen(); }
         }
         registerActivity();
     }
+    // ---- SELECT SHORT ----
     else if (ev == BTN_SELECT) {
-        // Short press: activate current menu item. Same per-screen logic as before.
         if (currentScreen == SCREEN_MAIN) {
             if (menuCursor == 0) currentScreen = SCREEN_BUS_INFO;
             else if (menuCursor == 1) currentScreen = SCREEN_VOICE;
-            else if (menuCursor == 2) currentScreen = SCREEN_TRIPS;
+            else if (menuCursor == 2) { currentScreen = SCREEN_TRIPS; workers.requestTripStateSync(); }
             else if (menuCursor == 3) currentScreen = SCREEN_SETTINGS;
             menuCursor = 0; menuScroll = 0;
             drawCurrentScreen();
         }
         else if (currentScreen == SCREEN_BUS_INFO) {
-            currentScreen = SCREEN_MAIN;
+            currentScreen = SCREEN_MAIN; menuCursor = 0; drawCurrentScreen();
+        }
+        else if (currentScreen == SCREEN_VOICE) {
+            if (menuCursor == 0) startAudioRecording();
+            else if (menuCursor == 1) { currentScreen = SCREEN_VOICE_INBOX; menuCursor = 0; drawCurrentScreen(); }
+            else if (menuCursor == 2) {
+                if (micBusy || !speaker.playTone(440, 1200, pendingVolume)) showTempMessage("SPEAKER", "Busy / unavailable", 2000);
+                else showTempMessage("SPEAKER TEST", "440 Hz tone...", 2000);
+            }
+            else if (menuCursor == 3) { pendingVolume = speakerVolume; currentScreen = SCREEN_VOICE_VOLUME; drawCurrentScreen(); }
+            else { currentScreen = SCREEN_MAIN; menuCursor = 0; drawCurrentScreen(); }
+        }
+        else if (currentScreen == SCREEN_VOICE_INBOX) {
+            if (menuCursor == 0 || menuCursor == 1) {
+                startVoicePlayback(menuCursor);
+            } else if (menuCursor == 2) {
+                startBeeps(1, 150, 0);
+                currentScreen = SCREEN_VOICE_DELETE_MENU;
+                menuCursor = 0;
+                drawCurrentScreen();
+            }
+        }
+        else if (currentScreen == SCREEN_VOICE_DELETE_MENU) {
+            int choice = -1;
+            if (menuCursor == 0) choice = VOICE_DELETE_ALL;
+            else if (menuCursor == 1) choice = voiceSlots[0].valid ? VOICE_DELETE_1 : -1;
+            else if (menuCursor == 2) choice = voiceSlots[1].valid ? VOICE_DELETE_2 : -1;
+            if (choice == -1) { showTempMessage("EMPTY SLOT", "", 1500); }
+            else {
+                deleteChoice = choice;
+                currentScreen = SCREEN_VOICE_CONFIRM;
+                drawCurrentScreen();
+                startBeeps(1, 150, 0);
+            }
+        }
+        else if (currentScreen == SCREEN_VOICE_CONFIRM) {
+            startBeeps(2, 100, 80);
+            if (deleteChoice == VOICE_DELETE_ALL) {
+                if (!workers.enqueueDeleteAudio("", BUS_ID.c_str(), true)) {
+                    startBeeps(3, 80, 60);
+                    showTempMessage("DELETE FAILED", "Worker busy", 2000);
+                }
+            } else {
+                int idx = deleteChoice - 1;
+                if (voiceSlots[idx].valid) {
+                    if (!workers.enqueueDeleteAudio(voiceSlots[idx].id.c_str(), BUS_ID.c_str(), false)) {
+                        startBeeps(3, 80, 60);
+                        showTempMessage("DELETE FAILED", "Worker busy", 2000);
+                    }
+                }
+            }
+            currentScreen = SCREEN_VOICE_INBOX;
             menuCursor = 0;
             drawCurrentScreen();
         }
-        else if (currentScreen == SCREEN_VOICE) {
-            if (menuCursor == 0) { startAudioRecording(); }
-            else { currentScreen = SCREEN_MAIN; menuCursor = 0; drawCurrentScreen(); }
+        else if (currentScreen == SCREEN_VOICE_PLAYING) {
+            stopVoicePlayback();
+            currentScreen = SCREEN_VOICE_INBOX;
+            menuCursor = 0;
+            drawCurrentScreen();
+        }
+        else if (currentScreen == SCREEN_VOICE_VOLUME) {
+            saveVolume(pendingVolume);
+            currentScreen = SCREEN_VOICE;
+            menuCursor = 3;
+            drawCurrentScreen();
         }
         else if (currentScreen == SCREEN_TRIPS) {
             if (menuCursor == 0) {
                 if (tripActive) apiEndTrip(); else apiStartTrip();
                 delay(1000);
                 drawCurrentScreen();
-            }
-            else if (menuCursor == 1) {
-                currentScreen = SCREEN_PASSENGERS;
-                menuCursor = 0;
-                drawCurrentScreen();
-            }
-            else { currentScreen = SCREEN_MAIN; menuCursor = 0; drawCurrentScreen(); }
+            } else if (menuCursor == 1) {
+                currentScreen = SCREEN_PASSENGERS; menuCursor = 0; drawCurrentScreen();
+            } else { currentScreen = SCREEN_MAIN; menuCursor = 0; drawCurrentScreen(); }
         }
         else if (currentScreen == SCREEN_PASSENGERS) {
-            currentScreen = SCREEN_TRIPS;
-            menuCursor = 1;
-            drawCurrentScreen();
+            currentScreen = SCREEN_TRIPS; menuCursor = 1; workers.requestTripStateSync(); drawCurrentScreen();
         }
         else if (currentScreen == SCREEN_SETTINGS) {
-            if (menuCursor == 0) {
-                pendingBrightness = brightnessValue;
-                currentScreen = SCREEN_ADJUST_BRIGHTNESS;
-                drawCurrentScreen();
-            }
-            else if (menuCursor == 1) {
-                pendingRecDur = RECORD_SECONDS;
-                currentScreen = SCREEN_ADJUST_REC_DUR;
-                drawCurrentScreen();
-            }
-            else if (menuCursor == 2) {
-                currentScreen = SCREEN_CONFIRM_CLEAR;
-                drawCurrentScreen();
-            }
-            else if (menuCursor == 3) {
-                ESP.restart();
-            }
+            if (menuCursor == 0) { pendingBrightness = brightnessValue; currentScreen = SCREEN_ADJUST_BRIGHTNESS; drawCurrentScreen(); }
+            else if (menuCursor == 1) { pendingRecDur = RECORD_SECONDS; currentScreen = SCREEN_ADJUST_REC_DUR; drawCurrentScreen(); }
+            else if (menuCursor == 2) { currentScreen = SCREEN_CONFIRM_CLEAR; drawCurrentScreen(); }
+            else if (menuCursor == 3) { ESP.restart(); }
             else { currentScreen = SCREEN_MAIN; menuCursor = 0; drawCurrentScreen(); }
         }
         else if (currentScreen == SCREEN_ADJUST_BRIGHTNESS) {
             saveBrightness(pendingBrightness);
-            currentScreen = SCREEN_SETTINGS;
-            menuCursor = 0;
-            drawCurrentScreen();
+            currentScreen = SCREEN_SETTINGS; menuCursor = 0; drawCurrentScreen();
         }
         else if (currentScreen == SCREEN_ADJUST_REC_DUR) {
             saveRecDur(pendingRecDur);
-            currentScreen = SCREEN_SETTINGS;
-            menuCursor = 1;
-            drawCurrentScreen();
+            currentScreen = SCREEN_SETTINGS; menuCursor = 1; drawCurrentScreen();
         }
         registerActivity();
     }
@@ -698,10 +1009,10 @@ void setup() {
     Serial.println("UFTB SmartBus - FULL SYSTEM");
     Serial.println("========================================");
 
-    Diag::begin();                 // reset reason / boot count / last stage (before any hardware init)
+    Diag::begin();
     Diag::crumb("setup: resMgr");
     resMgr.begin();
-    buzzer.begin();                // GPA4 owner: forces OFF, starts BuzzerTask
+    buzzer.begin();
 
     if (display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
         oledOk = true;
@@ -725,8 +1036,6 @@ void setup() {
     Diag::crumb("setup: inputs");
     inputs.begin();
 
-    // Queue + input task start here so the emergency button is monitored from now on (also during
-    // the long Wi-Fi/portal phase of setup). Events are consumed by loop() after setup().
     buttonQueue = xQueueCreate(16, sizeof(ButtonEvent));
     if (buttonQueue == NULL) {
         Serial.println("[ERROR] Failed to create button queue!");
@@ -734,7 +1043,6 @@ void setup() {
         Serial.println("[ERROR] Input task not running: buttons and emergency are DISABLED");
     }
 
-    // Factory reset only if SELECT is held continuously for 1.5 s at boot (a spurious/short read cannot wipe NVS).
     if (inputs.bootSelectHeld(1500)) {
         Serial.println("[FACTORY RESET] Wiping memory...");
         preferences.begin("smartbus", false);
@@ -748,20 +1056,18 @@ void setup() {
     BUS_ID = preferences.getString("busId", "");
     brightnessValue = preferences.getInt("brightness", 128);
     RECORD_SECONDS = preferences.getInt("recDuration", 30);
+    speakerVolume = preferences.getInt("spkVolume", 80);
     preferences.end();
+
+    voiceLoadNVS();
 
     Serial.printf("[BOOT] busId from NVS: '%s'\n", BUS_ID.c_str());
 
-    // --- CRITICAL: SETUP MODE ---
-    // (unchanged: portal + Bus ID form when no Bus ID is stored)
     if (BUS_ID == "") {
         Serial.println("[SETUP] No Bus ID found. Starting Captive Portal...");
-
         WiFiManager wifiManager;
         wifiManager.setConfigPortalTimeout(300);
-
         wifiManager.startConfigPortal("SmartBus-Setup");
-
         WebServer server(80);
         if (oledOk) {
             display.clearDisplay();
@@ -771,7 +1077,6 @@ void setup() {
             display.println(WiFi.localIP());
             oledPush();
         }
-
         server.on("/", HTTP_GET, [&]() {
             String html = "<html><body><h2>SmartBus Setup</h2>";
             html += "<form action='/save' method='GET'>";
@@ -779,33 +1084,20 @@ void setup() {
             html += "<input type='submit' value='Save & Reboot'></form></body></html>";
             server.send(200, "text/html", html);
         });
-
-        // CHANGED: B2 — begin/putString/read-back/end, verify write, don't reboot on failure.
         server.on("/save", HTTP_GET, [&]() {
-            if (!server.hasArg("busId")) {
-                server.send(400, "text/plain", "Missing busId");
-                return;
-            }
-
+            if (!server.hasArg("busId")) { server.send(400, "text/plain", "Missing busId"); return; }
             String rawId = server.arg("busId");
             rawId.trim(); rawId.toUpperCase();
             rawId.replace("BUS-", ""); rawId.replace("BUS", "");
             char formattedId[10];
             sprintf(formattedId, "BUS-%02d", rawId.toInt());
             String newId = String(formattedId);
-
             preferences.begin("smartbus", false);
             size_t written = preferences.putString("busId", newId);
-            // B2: read back to confirm NVS actually accepted the value
             String readBack = preferences.getString("busId", "");
             preferences.end();
-
-            Serial.printf("[NVS] putString returned %u bytes, readback='%s' (wanted '%s')\n",
-                          (unsigned)written, readBack.c_str(), newId.c_str());
-
             bool ok = (written == newId.length()) && (readBack == newId);
             if (!ok) {
-                // Do NOT reboot. Show the error on the OLED so the user can see why.
                 if (oledOk) {
                     display.clearDisplay();
                     display.setCursor(0, 0);
@@ -815,31 +1107,23 @@ void setup() {
                     display.println("Retry in browser.");
                     oledPush();
                 }
-                server.send(500, "text/html",
-                    "<h1 style='color:red;'>NVS WRITE FAILED</h1>"
-                    "<p>Bus ID was not saved to flash. Try again.</p>"
-                    "<p><a href='/'>Retry</a></p>");
+                server.send(500, "text/html", "<h1 style='color:red;'>NVS WRITE FAILED</h1><p>Try again.</p>");
                 return;
             }
-
             BUS_ID = newId;
             server.send(200, "text/html", "<h1 style='color:green;'>Success! Rebooting...</h1>");
             delay(3000);
             ESP.restart();
         });
-
         server.begin();
         while (true) { server.handleClient(); delay(10); }
     }
 
-    // --- IF WE GET HERE, BUS_ID EXISTS. CONNECT TO WIFI ---
-    // CHANGED: C — use WiFiManager::autoConnect() so stored 'wm' credentials are used,
-    //          with a bounded connect timeout and a fallback portal if they fail.
     Serial.println("[WiFi] Connecting via WiFiManager autoConnect...");
     {
         WiFiManager wifiManager;
-        wifiManager.setConnectTimeout(20);         // seconds
-        wifiManager.setConfigPortalTimeout(180);   // seconds
+        wifiManager.setConnectTimeout(20);
+        wifiManager.setConfigPortalTimeout(180);
         bool connected = wifiManager.autoConnect("SmartBus-Setup");
         if (connected) {
             Serial.print("[WiFi] Connected! IP: ");
@@ -849,17 +1133,15 @@ void setup() {
         }
     }
 
-    // --- NOW INITIALIZE EVERYTHING ELSE ---
     if (oledOk) {
         oledCmd(SSD1306_SETCONTRAST);
         oledCmd(brightnessValue);
     }
 
     drawMainScreen();
-
     Serial.println("[SETUP] Operating as: " + BUS_ID);
 
-    Wire.setClock(100000);     // unchanged from your original
+    Wire.setClock(100000);
     SPI.begin(7, 8, 9, SD_CS);
     delay(500);
     if (rfid.begin()) Serial.println("[OK] MFRC522 RFID found.");
@@ -873,7 +1155,8 @@ void setup() {
 
     initPDM();
 
-    gsm.begin();
+    if (gsm.begin()) Serial.println("[OK] SIM800L answers AT.");
+    else Serial.println("[ERROR] SIM800L not answering: SMS/calls will fail until it does.");
     net.setBusId(BUS_ID);
     net.begin();
 
@@ -890,57 +1173,14 @@ void setup() {
     ArduinoOTA.begin();
     Serial.println("[OTA] Ready. Hostname: " + BUS_ID + ".local");
 
-    net.setMessageCallback([](String payload) {
-        int start = payload.indexOf(":") + 2;
-        int end = payload.indexOf("\"", start);
-        mqttRequestMessage = payload.substring(start, end);
-        hasNewMqttRequest = true;
-        registerActivity();
-    });
-
-    net.setCameraCallback([](String payload) {
-        int start = payload.indexOf(":") + 2;
-        int end = payload.indexOf("\"", start);
-        cameraRequestId = payload.substring(start, end);
-        hasCameraRequest = true;
-    });
-
-    net.setAudioCallback([](String payload) {
-        hasAudioRequest = true;
-        registerActivity();
-    });
-
-    net.setAdminCallCallback([](String payload) {
-        int start = payload.indexOf(":") + 2;
-        int end = payload.indexOf("\"", start);
-        adminCallNumber = payload.substring(start, end);
-        hasAdminCallRequest = true;
-        registerActivity();
-    });
-
-    net.setContactsUpdateCallback([](String payload) {
-        int start = payload.indexOf("[") + 1;
-        int end = payload.indexOf("]");
-        String list = payload.substring(start, end);
-        String nums[5];
-        int count = 0;
-        int quoteStart = 0;
-        while (count < 5) {
-            quoteStart = list.indexOf("\"", quoteStart);
-            if (quoteStart < 0) break;
-            int quoteEnd = list.indexOf("\"", quoteStart + 1);
-            if (quoteEnd < 0) break;
-            nums[count] = list.substring(quoteStart + 1, quoteEnd);
-            count++;
-            quoteStart = quoteEnd + 1;
-        }
-        gsm.updateContacts(nums, count);
-    });
+    speaker.setBlockedFlag(&micBusy);
+    speaker.setVolume((uint8_t)speakerVolume);
+    if (!speaker.begin()) Serial.println("[ERROR] Speaker playback task not running");
+    if (!workers.begin()) Serial.println("[ERROR] Background workers not fully running");
 
     Diag::crumb("setup: gps");
-    gps.begin();                  // GPS on Serial1 (GPIO44), own drain task. GSM is on Serial2.
+    gps.begin();
 
-    // Presses made during the (possibly long) setup are stale; only an emergency hold is kept.
     if (buttonQueue != NULL) {
         ButtonEvent pending;
         bool emergencyPending = false;
@@ -960,7 +1200,6 @@ void setup() {
 
 // --- LOOP ---
 void loop() {
-    // loop() latency diagnostics: a long iteration delays UI event handling (not button detection).
     static uint32_t lastLoopStart = 0;
     static uint32_t maxLoopGapMs = 0;
     {
@@ -971,17 +1210,28 @@ void loop() {
 
     ArduinoOTA.handle();
 
-    if (oledOk && oledAwake && !oledShowingTemp && audioState == AUDIO_IDLE) {
-        if (millis() - lastOledActivity > OLED_TIMEOUT_MS) {
-            sleepOled();
-        }
+    if (oledOk && oledAwake && !oledShowingTemp && audioState == AUDIO_IDLE && currentScreen != SCREEN_VOICE_PLAYING) {
+        if (millis() - lastOledActivity > OLED_TIMEOUT_MS) sleepOled();
     }
-
     if (oledOk && oledShowingTemp && millis() > oledRestoreTime) {
         drawMainScreen();
     }
 
-    // --- PROCESS BUTTON EVENTS FROM QUEUE ---
+    if (currentScreen == SCREEN_VOICE_PLAYING && oledOk && oledAwake) {
+        static uint32_t lastProg = 0;
+        if (millis() - lastProg > 200) {
+            lastProg = millis();
+            if (!speaker.isPlaying()) {
+                currentScreen = SCREEN_VOICE_INBOX;
+                menuCursor = 0;
+                playingSlotIdx = -1;
+                drawCurrentScreen();
+            } else {
+                drawCurrentScreen();
+            }
+        }
+    }
+
     ButtonEvent ev;
     while (buttonQueue != NULL && xQueueReceive(buttonQueue, &ev, 0) == pdTRUE) {
         processButtonEvent(ev);
@@ -989,66 +1239,123 @@ void loop() {
 
     updateAudioRecording();
 
-    if (hasCameraRequest) {
-        hasCameraRequest = false;
-        String base64Image = camera.captureBase64();
-        if (base64Image != "" && net.isConnected()) {
-            net.uploadPhoto(cameraRequestId, base64Image);
-        }
+    static uint32_t lastPrune = 0;
+    if (millis() - lastPrune > 60000) {
+        lastPrune = millis();
+        voicePruneExpired();
     }
 
-    if (hasAudioRequest) {
-        hasAudioRequest = false;
-        startBeeps(3, 100, 200);
-        startAudioRecording();
-    }
-
-    if (hasNewMqttRequest) {
-        hasNewMqttRequest = false;
-        startBeeps(5, 1000, 1000);
-        showTempMessage("NEW REQUEST:", mqttRequestMessage, 5000);
-    }
-
-    if (hasAdminCallRequest) {
-        hasAdminCallRequest = false;
-        showTempMessage("ADMIN CALLING...", "", 2000);
-        gsm.makeAdminCall(adminCallNumber);
-    }
-
-    net.loopMQTT();
-
-    if (rfid.isConnected() && rfid.scan()) {
-        String uid = rfid.getLastUID();
-        showTempMessage("BOARDING...", "UID: " + uid, 2000);
-        if (net.isConnected()) {
-            String studentName = net.postAttendance(uid, "BOARDING", BUS_ID);
-            if (studentName != "") {
-                if (recentNamesCount < 10) {
-                    recentNames[recentNamesCount++] = studentName;
-                } else {
-                    for (int i = 0; i < 9; i++) recentNames[i] = recentNames[i+1];
-                    recentNames[9] = studentName;
+    {
+        UiEvent ue;
+        int handled = 0;
+        while (handled++ < 6 && workers.pollEvent(ue)) {
+            switch (ue.type) {
+                case UE_SERVER_MESSAGE:
+                    registerActivity();
+                    startBeeps(5, 1000, 1000);
+                    showTempMessage("NEW REQUEST:", String(ue.a), 5000);
+                    break;
+                case UE_CAMERA_REQUEST: {
+                    String* img = new (std::nothrow) String(camera.captureBase64());
+                    if (img && *img != "" && net.isConnected() && workers.enqueuePhoto(ue.a, img)) {
+                        img = nullptr;
+                    }
+                    if (img) delete img;
+                    break;
                 }
+                case UE_RECORD_REQUEST:
+                    registerActivity();
+                    startBeeps(3, 100, 200);
+                    startAudioRecording();
+                    break;
+                case UE_ADMIN_CALL:
+                    registerActivity();
+                    showTempMessage(String(ue.a), String(ue.b), 3000);
+                    break;
+                case UE_STUDENT:
+                    if (recentNamesCount < 10) recentNames[recentNamesCount++] = String(ue.a);
+                    else {
+                        for (int i = 0; i < 9; i++) recentNames[i] = recentNames[i+1];
+                        recentNames[9] = String(ue.a);
+                    }
+                    break;
+                case UE_ALERT_RESULT:
+                case UE_AUDIO_RESULT:
+                    registerActivity();
+                    showTempMessage(String(ue.a), String(ue.b), 4000);
+                    break;
+                case UE_PLAY_RESULT:
+                    registerActivity();
+                    showTempMessage(String(ue.a), String(ue.b), 3000);
+                    break;
+                case UE_VOICE_RECEIVED: {
+                    uint32_t dur = 0;
+                    String timeLbl = "";
+                    String meta = String(ue.c);
+                    int sep = meta.indexOf('|');
+                    if (sep >= 0) {
+                        dur = (uint32_t)meta.substring(0, sep).toInt();
+                        timeLbl = meta.substring(sep + 1);
+                    }
+                    voicePushSlot(String(ue.a), String(ue.b), dur, timeLbl);
+                    registerActivity();
+                    startBeeps(3, 100, 100);
+                    char sub[24];
+                    snprintf(sub, sizeof(sub), "%s %us", timeLbl.length() ? timeLbl.c_str() : "--:--", (unsigned)dur);
+                    showTempMessage("NEW VOICE MSG", sub, 3000);
+                    break;
+                }
+                case UE_VOICE_DELETED: {
+                    String a = String(ue.a);
+                    if (a == "ALL") {
+                        voiceClearAll();
+                        startBeeps(1, 250, 0);
+                        showTempMessage("VOICES DELETED", "", 1500);
+                    } else {
+                        voiceRemoveById(a);
+                        startBeeps(1, 250, 0);
+                        showTempMessage("VOICE DELETED", "", 1500);
+                    }
+                    if (currentScreen == SCREEN_VOICE_INBOX || currentScreen == SCREEN_VOICE_DELETE_MENU) {
+                        if (menuCursor > 2) menuCursor = 0;
+                        drawCurrentScreen();
+                    }
+                    break;
+                }
+                case UE_TRIP_STATE: {
+                    bool nowActive = (String(ue.a) == "1");
+                    if (nowActive != tripActive) {
+                        tripActive = nowActive;
+                        if (currentScreen == SCREEN_TRIPS) drawCurrentScreen();
+                    }
+                    break;
+                }
+                default:
+                    break;
             }
         }
     }
 
-    // --- EMERGENCY BUTTON ---
-    // Detection (debounce + continuous 3 s hold + re-arm on release) is done by InputManager's task;
-    // it arrives as BTN_EMERGENCY through buttonQueue and is handled in processButtonEvent().
+    if (rfid.scan()) {
+        String uid = rfid.getLastUID();
+        showTempMessage("BOARDING...", "UID: " + uid, 2000);
+        if (!workers.enqueueAttendance(BUS_ID.c_str(), uid.c_str(), "BOARDING")) {
+            Serial.println("[RFID] attendance queue full: scan dropped");
+        }
+    }
 
     static unsigned long lastGps = 0;
     if (millis() - lastGps > 5000 && audioState == AUDIO_IDLE) {
         lastGps = millis();
         if (gps.hasFix() && net.isConnected()) {
-            net.postGPS(BUS_ID, gps.getLat(), gps.getLng(), gps.getSpeed(), (gps.getSpeed() > 2.0) ? "Moving" : "Stopped");
+            workers.enqueueGps(BUS_ID.c_str(), gps.getLat(), gps.getLng(), gps.getSpeed(), gps.getSpeed() > 2.0);
         }
     }
 
     static unsigned long lastHeartbeat = 0;
     if (millis() - lastHeartbeat > 10000) {
         lastHeartbeat = millis();
-        Serial.printf("[Status] %s | WiFi: %s | OLED: %d (awake=%d)\n", BUS_ID.c_str(), net.getStatus().c_str(), oledOk, (int)oledAwake);
+        Serial.printf("[Status] %s | WiFi: %s | OLED: %d (awake=%d) | Vol=%d | Trip=%d\n", BUS_ID.c_str(), net.getStatus().c_str(), oledOk, (int)oledAwake, speakerVolume, (int)tripActive);
         InputStats is = inputs.getStats();
         I2CStats i2 = resMgr.getI2CStats();
         Serial.printf("[Input] healthy=%d raw=0x%02X polls=%lu readFail=%lu maxGap=%lums up=%lu down=%lu sel=%lu long=%lu wake=%lu emerg=%lu qDrop=%lu stackFree=%luB\n",
@@ -1065,7 +1372,12 @@ void loop() {
                       (unsigned long)bz.emergencyStarts, (unsigned long)bz.emergencyIgnored,
                       (unsigned long)bz.guardTrips, (unsigned long)bz.writeFails);
         Serial.printf("[GPS] %s\n", gps.diagLine().c_str());
+        Serial.printf("[GSM] %s\n", gsm.diagLine().c_str());
+        Serial.printf("[AUDIO] %s\n", speaker.diagLine().c_str());
+        Serial.printf("[WORKERS] %s | MQTT=%d | VoiceSlots=%d\n", workers.diagLine().c_str(), (int)net.mqttConnected(), voiceCount());
         Diag::printHeap("hb");
         maxLoopGapMs = 0;
     }
+
+    vTaskDelay(pdMS_TO_TICKS(2));
 }

@@ -31,6 +31,7 @@
 #define MCP_PIN_SELECT    3
 #define MCP_PIN_BUZZER    4
 #define MCP_PIN_RFID_CS   5
+#define MCP_PIN_GSM_DTR   6   // Phase 2: SIM800L DTR (via 1k/4.7k divider). LOW = modem awake, HIGH = may sleep (AT+CSCLK=1)
 
 struct I2CStats {
     uint32_t lockTimeouts;
@@ -67,6 +68,7 @@ public:
     // Outputs (shadow-register based, one write each)
     void setRfidCS(bool active);              // active = CS LOW
     bool setBuzzer(bool on);
+    bool setModemDTR(bool sleepAllowed);      // GPA6: false = LOW = modem awake (default), true = HIGH
 
     // Compatibility wrappers (only outputs GPA4 / GPA5 are writable)
     void pinModeMCP(uint8_t pin, uint8_t mode);       // no-op: direction is set centrally

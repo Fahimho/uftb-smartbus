@@ -11,6 +11,37 @@ import os from "os";
 const router = Router();
 const db = getFirestore();
 
+// Helper: delete all audioBroadcasts for a busId (Firestore + Storage) + MQTT CLEAR_ALL
+async function clearAllAudioBroadcastsForBus(busId: string) {
+  const snap = await db.collection("audioBroadcasts").where("busId", "==", busId).get();
+  if (snap.empty) return 0;
+
+  const batch = db.batch();
+  const bucket = getStorage().bucket("uftb-smartbus-dev.appspot.com");
+
+  for (const doc of snap.docs) {
+    const storagePath = doc.data()?.storagePath;
+    if (storagePath) {
+      await bucket.file(storagePath).delete().catch(() => {});
+    }
+    batch.delete(doc.ref);
+  }
+  await batch.commit();
+
+  mqttClient.publish(`smartbus/${busId}/audio`, JSON.stringify({ action: "CLEAR_ALL" }));
+  return snap.size;
+}
+
+// Helper: compact Bangladesh time label for 128x64 OLED (e.g. "2:36A", "11:05P")
+function makeTimeLabel(d: Date): string {
+  const bd = new Date(d.getTime() + 6 * 60 * 60 * 1000);
+  const hh = bd.getUTCHours();
+  const mm = String(bd.getUTCMinutes()).padStart(2, '0');
+  const ampm = hh >= 12 ? 'P' : 'A';
+  const h12 = hh % 12 || 12;
+  return `${h12}:${mm}${ampm}`;
+}
+
 // ==========================================
 // 1. Fleet Setup (Driver & Helper)
 // ==========================================
@@ -116,7 +147,7 @@ router.post("/start", async (req: Request, res: Response) => {
 });
 
 // ==========================================
-// 5. End a Trip
+// 5. End a Trip (also clears GPS trail + audio broadcasts)
 // ==========================================
 router.post("/end", async (req: Request, res: Response) => {
   try {
@@ -135,7 +166,6 @@ router.post("/end", async (req: Request, res: Response) => {
     });
 
     const historySnapshot = await db.collection("gpsHistory").where("busId", "==", busId).get();
-    
     if (!historySnapshot.empty) {
       const batch = db.batch();
       historySnapshot.docs.forEach((doc) => { 
@@ -145,7 +175,12 @@ router.post("/end", async (req: Request, res: Response) => {
       console.log(`[CLEANUP] Deleted ${historySnapshot.size} GPS points for ${busId}`);
     }
 
-    res.status(200).json({ message: "Trip ended and GPS trail cleared" });
+    const clearedAudio = await clearAllAudioBroadcastsForBus(busId);
+    if (clearedAudio > 0) {
+      console.log(`[CLEANUP] Deleted ${clearedAudio} audio broadcast(s) for ${busId}`);
+    }
+
+    res.status(200).json({ message: "Trip ended, GPS trail and voice broadcasts cleared" });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
@@ -172,13 +207,12 @@ router.post("/attendance", async (req: Request, res: Response) => {
 
     const tripId = activeTrips.docs[0]!.id;
     
-    // Try to find the student's real name in Firestore
     let finalName = studentName || "Unknown";
     const studentQuery = await db.collection("users").where("rfidUid", "==", uid).get();
     if (!studentQuery.empty) {
       finalName = studentQuery.docs[0].data().displayName || "Unknown";
     } else if (studentName) {
-      finalName = studentName; // fallback to whatever the ESP32 sent
+      finalName = studentName;
     }
 
     const eventData = {
@@ -189,7 +223,6 @@ router.post("/attendance", async (req: Request, res: Response) => {
 
     const docRef = await db.collection("tripAttendance").add(eventData);
     
-    // SEND THE NAME BACK TO THE ESP32
     res.status(201).json({ 
       message: "Attendance recorded", 
       eventId: docRef.id,
@@ -385,19 +418,44 @@ router.post("/photo/upload", async (req: Request, res: Response) => {
 // ==========================================
 router.post("/audio/send", async (req: Request, res: Response) => {
   try {
-    const { busId, audioBase64 } = req.body;
+    const { busId, audioBase64, durationSec } = req.body;
+    if (!busId || !audioBase64) {
+      res.status(400).json({ error: "Missing busId or audioBase64" });
+      return;
+    }
+
     const base64Data = audioBase64.replace(/^data:audio\/webm;base64,/, "");
     const buffer = Buffer.from(base64Data, "base64");
     const bucket = getStorage().bucket("uftb-smartbus-dev.appspot.com");
-    const fileName = `audio/${Date.now()}.webm`;
+    const fileName = `audio/${busId}-${Date.now()}.webm`;
     const file = bucket.file(fileName);
     
     await file.save(buffer, { metadata: { contentType: "audio/webm" } });
 
-    const topic = `smartbus/${busId}/audio`;
-    mqttClient.publish(topic, JSON.stringify({ action: "PLAY_AUDIO", url: fileName }));
+    const now = new Date();
+    const dur = Number(durationSec) || 0;
+    const timeLabel = makeTimeLabel(now);
+    const expiresAt = new Date(now.getTime() + 2 * 60 * 60 * 1000).toISOString();
+    const docRef = await db.collection("audioBroadcasts").add({
+      busId,
+      storagePath: fileName,
+      durationSec: dur,
+      timeLabel,
+      createdAt: now.toISOString(),
+      expiresAt,
+      status: "READY"
+    });
 
-    res.status(200).json({ message: "Audio sent to bus" });
+    const topic = `smartbus/${busId}/audio`;
+    mqttClient.publish(topic, JSON.stringify({
+      action: "PLAY_AUDIO",
+      id: docRef.id,
+      url: fileName,
+      durationSec: String(dur),
+      timeLabel
+    }));
+
+    res.status(200).json({ message: "Audio sent to bus", broadcastId: docRef.id });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
@@ -451,7 +509,7 @@ router.delete("/photo/:requestId", async (req: Request, res: Response) => {
 });
 
 // ==========================================
-// NEW: 18. Admin Requests Voice Recording from Bus
+// 18. Admin Requests Voice Recording from Bus
 // ==========================================
 router.post("/voice/request", async (req: Request, res: Response) => {
   try {
@@ -482,7 +540,7 @@ router.post("/voice/request", async (req: Request, res: Response) => {
 });
 
 // ==========================================
-// NEW: 19. ESP32 Uploads Raw PCM, Backend Converts to MP3
+// 19. ESP32 Uploads Raw PCM, Backend Converts to MP3
 // ==========================================
 router.post("/voice/upload", async (req: Request, res: Response) => {
   const tempPcmPath = path.join(os.tmpdir(), `pcm_${Date.now()}.pcm`);
@@ -495,12 +553,10 @@ router.post("/voice/upload", async (req: Request, res: Response) => {
       return;
     }
 
-    // 1. Save raw PCM buffer to a temp file
     fs.writeFileSync(tempPcmPath, req.body);
     console.log(`[VOICE] Received ${req.body.length} bytes from ${busId}`);
 
-    // 2. Run FFmpeg to convert PCM -> MP3
-    const ffmpegPath = "ffmpeg"; // Ensure FFmpeg is in PATH
+    const ffmpegPath = "ffmpeg";
     const ffmpegArgs = [
       "-hide_banner",
       "-loglevel", "error",
@@ -525,14 +581,12 @@ router.post("/voice/upload", async (req: Request, res: Response) => {
       });
     });
 
-    // 3. Upload MP3 to Firebase Storage
     const bucket = getStorage().bucket("uftb-smartbus-dev.appspot.com");
     const mp3Buffer = fs.readFileSync(tempMp3Path);
     const storagePath = `voice-inbox/${busId}-${Date.now()}.mp3`;
     const file = bucket.file(storagePath);
     await file.save(mp3Buffer, { metadata: { contentType: "audio/mpeg" } });
 
-    // 4. Save metadata to Firestore
     const duration = Math.round(req.body.length / 2 / (Number(sampleRate) || 16000));
     const docRef = await db.collection("voiceRequests").add({
       busId,
@@ -543,14 +597,12 @@ router.post("/voice/upload", async (req: Request, res: Response) => {
       uploadedAt: new Date().toISOString(),
     });
 
-    // Cleanup temp files
     fs.unlinkSync(tempPcmPath);
     fs.unlinkSync(tempMp3Path);
 
     console.log(`[VOICE] Stored MP3 for ${busId} (${mp3Buffer.length} bytes, ${duration}s)`);
     res.status(201).json({ message: "Voice message stored", voiceId: docRef.id });
   } catch (error: any) {
-    // Cleanup on error
     if (fs.existsSync(tempPcmPath)) fs.unlinkSync(tempPcmPath);
     if (fs.existsSync(tempMp3Path)) fs.unlinkSync(tempMp3Path);
     console.error("[VOICE] Upload failed:", error.message);
@@ -573,10 +625,8 @@ router.delete("/voice/:voiceId", async (req: Request, res: Response) => {
     const data = doc.data();
     const storagePath = data?.storagePath;
     
-    // Delete from Firestore
     await docRef.delete();
     
-    // Delete from Storage
     if (storagePath) {
       const bucket = getStorage().bucket("uftb-smartbus-dev.appspot.com");
       const file = bucket.file(storagePath);
@@ -590,4 +640,129 @@ router.delete("/voice/:voiceId", async (req: Request, res: Response) => {
     res.status(500).json({ error: error.message });
   }
 });
+
+// ==========================================
+// 21. Admin voice message as raw PCM for bus speaker
+// ==========================================
+router.get("/audio/pcm", async (req: Request, res: Response) => {
+  const stamp = `${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+  const tmpIn = path.join(os.tmpdir(), `play_${stamp}.webm`);
+  const tmpOut = path.join(os.tmpdir(), `play_${stamp}.pcm`);
+  try {
+    const storagePath = String(req.query.path || "");
+    if (!/^audio\/[A-Za-z0-9._-]+$/.test(storagePath) || storagePath.includes("..")) {
+      res.status(400).json({ error: "Invalid audio path" });
+      return;
+    }
+    const bucket = getStorage().bucket("uftb-smartbus-dev.appspot.com");
+    const file = bucket.file(storagePath);
+    const [exists] = await file.exists();
+    if (!exists) {
+      res.status(404).json({ error: "Audio not found" });
+      return;
+    }
+    await file.download({ destination: tmpIn });
+
+    const ffmpegArgs = [
+      "-hide_banner", "-loglevel", "error", "-y",
+      "-i", tmpIn,
+      "-t", "60",
+      "-f", "s16le", "-ar", "16000", "-ac", "1",
+      tmpOut,
+    ];
+    await new Promise<void>((resolve, reject) => {
+      const ff = spawn("ffmpeg", ffmpegArgs);
+      let stderr = "";
+      ff.stderr.on("data", (d) => { stderr += d.toString(); });
+      ff.on("error", (e) => reject(e));
+      ff.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`FFmpeg failed with code ${code}: ${stderr}`))));
+    });
+
+    const pcm = fs.readFileSync(tmpOut);
+    res.status(200)
+      .set({ "Content-Type": "application/octet-stream", "Content-Length": String(pcm.length) })
+      .send(pcm);
+  } catch (error: any) {
+    console.error("[AUDIO] pcm conversion failed:", error.message);
+    res.status(500).json({ error: error.message });
+  } finally {
+    if (fs.existsSync(tmpIn)) fs.unlinkSync(tmpIn);
+    if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+  }
+});
+
+// ==========================================
+// 22. DELETE single audio broadcast by ID (ESP32 or Admin)
+// ==========================================
+router.delete("/audio/:id", async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const docRef = db.collection("audioBroadcasts").doc(id);
+    const doc = await docRef.get();
+    if (!doc.exists) {
+      res.status(404).json({ error: "Audio broadcast not found" });
+      return;
+    }
+    const data = doc.data();
+    const busId = data?.busId;
+    const storagePath = data?.storagePath;
+
+    await docRef.delete();
+
+    if (storagePath) {
+      const bucket = getStorage().bucket("uftb-smartbus-dev.appspot.com");
+      const file = bucket.file(storagePath);
+      await file.delete().catch(() => {
+        console.log(`[STORAGE] Audio ${storagePath} already gone.`);
+      });
+    }
+
+    if (busId) {
+      mqttClient.publish(`smartbus/${busId}/audio`, JSON.stringify({
+        action: "DELETE_AUDIO",
+        id
+      }));
+    }
+
+    res.status(200).json({ message: "Audio broadcast deleted" });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ==========================================
+// 23. DELETE all audio broadcasts for a bus (ESP32 Delete All)
+// ==========================================
+router.delete("/audio/bus/:busId", async (req: Request, res: Response) => {
+  try {
+    const { busId } = req.params;
+    const count = await clearAllAudioBroadcastsForBus(busId);
+    res.status(200).json({ message: "All audio broadcasts cleared", count });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ==========================================
+// 24. Check if a bus currently has an active trip (for ESP32 OLED sync)
+// ==========================================
+router.get("/active/:busId", async (req: Request, res: Response) => {
+  try {
+    const busId = req.params.busId as string;
+    const active = await db.collection("trips")
+      .where("busId", "==", busId)
+      .where("status", "==", "IN_PROGRESS")
+      .limit(1)
+      .get();
+
+    if (active.empty) {
+      res.json({ active: false, tripId: null });
+    } else {
+      res.json({ active: true, tripId: active.docs[0].id });
+    }
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 export default router;
