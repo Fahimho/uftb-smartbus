@@ -42,17 +42,73 @@ function makeTimeLabel(d: Date): string {
   return `${h12}:${mm}${ampm}`;
 }
 
+// Helper: BD phone validation. Accepts 01XXXXXXXXX (11 digits) or +8801XXXXXXXXX (13 chars).
+// Returns normalized form (01XXXXXXXXX) or "" if invalid.
+function normalizeBdPhone(raw: any): string {
+  if (raw === undefined || raw === null) return "";
+  const s = String(raw).trim();
+  if (!s) return "";
+  if (!/^\+?[0-9]+$/.test(s)) return "";
+  let digits = s.startsWith("+880") ? "0" + s.slice(4) : s.startsWith("880") ? "0" + s.slice(3) : s;
+  if (!/^01[0-9]{9}$/.test(digits)) return "";
+  return digits;
+}
+
 // ==========================================
 // 1. Fleet Setup (Driver & Helper)
 // ==========================================
 router.post("/setup", async (req: Request, res: Response) => {
   try {
-    const { busId, busName, route, driverName, driverPhone, helperName, helperPhone, emergencyContacts } = req.body;
+    const {
+      busId, busName, route, driverName, driverPhone, helperName, helperPhone,
+      emergencyContacts, simNumber, emergencySmsText, notifyBySms, notifyByCall
+    } = req.body;
 
     if (!busId) {
       res.status(400).json({ error: "Missing busId" });
       return;
     }
+
+    // Validate SIM number if provided (empty allowed).
+    let simNorm = "";
+    if (simNumber !== undefined && String(simNumber).trim() !== "") {
+      simNorm = normalizeBdPhone(simNumber);
+      if (!simNorm) {
+        res.status(400).json({ error: "Invalid SIM number (use 01XXXXXXXXX or +8801XXXXXXXXX)" });
+        return;
+      }
+    }
+
+    // Validate emergencyContacts (all non-empty items must be valid BD numbers).
+    let contactsNorm: string[] = [];
+    if (emergencyContacts !== undefined) {
+      if (!Array.isArray(emergencyContacts)) {
+        res.status(400).json({ error: "emergencyContacts must be an array" });
+        return;
+      }
+      for (const c of emergencyContacts) {
+        if (String(c).trim() === "") continue;
+        const n = normalizeBdPhone(c);
+        if (!n) {
+          res.status(400).json({ error: `Invalid emergency contact: ${c}` });
+          return;
+        }
+        contactsNorm.push(n);
+      }
+    }
+
+    // Validate SMS text (max 80 chars, empty allowed).
+    let smsText = "";
+    if (emergencySmsText !== undefined && emergencySmsText !== null) {
+      smsText = String(emergencySmsText).trim();
+      if (smsText.length > 80) {
+        res.status(400).json({ error: "emergencySmsText must be ≤ 80 characters" });
+        return;
+      }
+    }
+
+    const smsFlag = notifyBySms === undefined ? true : !!notifyBySms;
+    const callFlag = notifyByCall === undefined ? true : !!notifyByCall;
 
     await db.collection("buses").doc(busId).set({
       busId,
@@ -62,15 +118,24 @@ router.post("/setup", async (req: Request, res: Response) => {
       driverPhone: driverPhone || "",
       helperName: helperName || "",
       helperPhone: helperPhone || "",
-      emergencyContacts: emergencyContacts || [],
+      emergencyContacts: contactsNorm,
+      simNumber: simNorm,
+      emergencySmsText: smsText,
+      notifyBySms: smsFlag,
+      notifyByCall: callFlag,
       updatedAt: new Date().toISOString()
     }, { merge: true });
 
-    if (emergencyContacts && Array.isArray(emergencyContacts)) {
-      const topic = `smartbus/${busId}/contacts`;
-      const payload = JSON.stringify({ numbers: emergencyContacts });
-      mqttClient.publish(topic, payload);
-    }
+    // Publish extended contacts payload (backward compatible: still has numbers)
+    const topic = `smartbus/${busId}/contacts`;
+    const payload = JSON.stringify({
+      numbers: contactsNorm,
+      notifyBySms: smsFlag,
+      notifyByCall: callFlag,
+      emergencySmsText: smsText,
+      simNumber: simNorm
+    });
+    mqttClient.publish(topic, payload);
 
     res.json({ message: "Fleet setup saved successfully" });
   } catch (error: any) {
@@ -90,6 +155,29 @@ router.get("/setup/:busId", async (req: Request, res: Response) => {
       return;
     }
     res.json(doc.data());
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ==========================================
+// 2B. Get emergency config (for ESP32 OLED BUS INFO SIM number)
+// ==========================================
+router.get("/config/:busId", async (req: Request, res: Response) => {
+  try {
+    const busId = req.params.busId as string;
+    const doc = await db.collection("buses").doc(busId).get();
+    if (!doc.exists) {
+      res.json({ simNumber: "", notifyBySms: true, notifyByCall: true, emergencySmsText: "" });
+      return;
+    }
+    const d = doc.data() as any;
+    res.json({
+      simNumber: d?.simNumber || "",
+      notifyBySms: d?.notifyBySms !== false,
+      notifyByCall: d?.notifyByCall !== false,
+      emergencySmsText: d?.emergencySmsText || ""
+    });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }

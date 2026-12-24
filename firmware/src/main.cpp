@@ -29,8 +29,8 @@
 #define I2C_SCL 6
 #define SD_CS 21
 #define GPS_RX 44
-#define GSM_RX 1
-#define GSM_TX 2
+#define GSM_RX 2
+#define GSM_TX 1
 #define SPK_LRC  3
 #define SPK_BCLK 4
 #define SPK_DIN  43
@@ -43,6 +43,7 @@
 const char* BACKEND_URL = "http://192.168.0.104:5000";
 const char* MQTT_SERVER = "nf9aa1f2.ala.asia-southeast1.emqxsl.com";
 String BUS_ID = "UNASSIGNED";
+String g_simNumber = "";   // NEW: shown on OLED BUS INFO
 Preferences preferences;
 
 Adafruit_SSD1306 display(128, 64, &Wire, -1);
@@ -97,8 +98,8 @@ struct VoiceSlot {
     bool     valid = false;
     String   id = "";
     String   url = "";
-    uint32_t durationSec = 0;     // NEW
-    String   timeLabel = "";      // NEW: e.g. "2:36A"
+    uint32_t durationSec = 0;
+    String   timeLabel = "";
     uint32_t receivedAtEpoch = 0;
     uint32_t receivedAtMs = 0;
     bool     viaEpoch = false;
@@ -306,11 +307,6 @@ void voicePruneExpired() {
     for (int i = 0; i < 2; i++) {
         if (!voiceSlots[i].valid) continue;
         bool expired = false;
-        if (voiceSlots[i].viaEpoch) {
-            if (voiceSlots[i].receivedAtEpoch > 0) {
-                // fallback to millis
-            }
-        }
         if (nowMs - voiceSlots[i].receivedAtMs > VOICE_TTL_MS) expired = true;
         if (expired) {
             voiceSlots[i].valid = false;
@@ -565,6 +561,7 @@ void drawCurrentScreen() {
         display.println("BUS INFO");
         display.println("");
         display.print("ID: "); display.println(BUS_ID);
+        display.print("SIM: "); display.println(g_simNumber.length() ? g_simNumber : "Not set");
         display.print("IP: "); display.println(WiFi.localIP().toString());
         display.print("GPS: "); display.print(gps.getSatellites()); display.println(" sats");
         display.setCursor(0, 56);
@@ -577,7 +574,7 @@ void drawCurrentScreen() {
         String items[] = {"1. Record New", String(inboxLabel), "3. Speaker Test", "4. Volume", "5. Back"};
         drawMenu("VOICE MESSAGES", items, 5);
     }
-           else if (currentScreen == SCREEN_VOICE_INBOX) {
+    else if (currentScreen == SCREEN_VOICE_INBOX) {
         char title[32];
         snprintf(title, sizeof(title), "VOICE INBOX (%d/2)", voiceCount());
         display.clearDisplay();
@@ -599,22 +596,19 @@ void drawCurrentScreen() {
         }
         lines[2] = "-- Delete --";
 
-        // Rows: 3 lines, each 8px tall, with 4px gap between rows
-        // y positions: 12, 24, 36  (12px pitch: 8px text + 4px gap)
-        // Highlight = exactly 8px tall at the same y as the text
         for (int i = 0; i < 3; i++) {
             int cellY = 16 + i * 12;
             if (i == menuCursor) {
-                display.fillRect(0, cellY, 128, 8, SSD1306_WHITE);   // exact 8px tall
+                display.fillRect(0, cellY, 128, 8, SSD1306_WHITE);
                 display.setTextColor(SSD1306_BLACK);
             } else {
                 display.setTextColor(SSD1306_WHITE);
             }
-            display.setCursor(4, cellY);            // baseline inside the 8px cell
+            display.setCursor(4, cellY);
             display.print(lines[i]);
         }
         display.setTextColor(SSD1306_WHITE);
-        display.setCursor(2, 54);                   // footer with 14px gap after row 3
+        display.setCursor(2, 54);
         display.print("SEL:Play LONG:Back");
         oledPush();
     }
@@ -1057,6 +1051,7 @@ void setup() {
     brightnessValue = preferences.getInt("brightness", 128);
     RECORD_SECONDS = preferences.getInt("recDuration", 30);
     speakerVolume = preferences.getInt("spkVolume", 80);
+    g_simNumber = preferences.getString("simNumber", "");
     preferences.end();
 
     voiceLoadNVS();
@@ -1159,6 +1154,32 @@ void setup() {
     else Serial.println("[ERROR] SIM800L not answering: SMS/calls will fail until it does.");
     net.setBusId(BUS_ID);
     net.begin();
+
+    // Fetch emergency config once (sim number + notify flags + sms template)
+    if (net.isConnected()) {
+        HTTPClient http;
+        String url = String(BACKEND_URL) + "/api/trips/config/" + BUS_ID;
+        http.begin(url);
+        http.setTimeout(4000);
+        int code = http.GET();
+        if (code == 200) {
+            String body = http.getString();
+            // use simple JSON extraction (no ArduinoJson dependency)
+            int k = body.indexOf("\"simNumber\":\"");
+            if (k >= 0) {
+                int s = k + 13;
+                int e = body.indexOf("\"", s);
+                if (e > s) {
+                    g_simNumber = body.substring(s, e);
+                    preferences.begin("smartbus", false);
+                    preferences.putString("simNumber", g_simNumber);
+                    preferences.end();
+                    gsm.setSimNumber(g_simNumber.c_str());
+                }
+            }
+        }
+        http.end();
+    }
 
     ArduinoOTA.setHostname(BUS_ID.c_str());
     ArduinoOTA.setPassword("uftbsmartbus");
@@ -1355,7 +1376,7 @@ void loop() {
     static unsigned long lastHeartbeat = 0;
     if (millis() - lastHeartbeat > 10000) {
         lastHeartbeat = millis();
-        Serial.printf("[Status] %s | WiFi: %s | OLED: %d (awake=%d) | Vol=%d | Trip=%d\n", BUS_ID.c_str(), net.getStatus().c_str(), oledOk, (int)oledAwake, speakerVolume, (int)tripActive);
+        Serial.printf("[Status] %s | WiFi: %s | OLED: %d (awake=%d) | Vol=%d | Trip=%d | SIM=%s\n", BUS_ID.c_str(), net.getStatus().c_str(), oledOk, (int)oledAwake, speakerVolume, (int)tripActive, g_simNumber.c_str());
         InputStats is = inputs.getStats();
         I2CStats i2 = resMgr.getI2CStats();
         Serial.printf("[Input] healthy=%d raw=0x%02X polls=%lu readFail=%lu maxGap=%lums up=%lu down=%lu sel=%lu long=%lu wake=%lu emerg=%lu qDrop=%lu stackFree=%luB\n",

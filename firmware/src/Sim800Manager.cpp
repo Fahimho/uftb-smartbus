@@ -17,11 +17,15 @@ static const char* resultName(int r) {
 Sim800Manager::Sim800Manager(int rxPin, int txPin, ResourceManager* rm) {
     _rxPin = rxPin;
     _txPin = txPin;
-    _serial = &Serial2;      // Hardware UART2. Serial1 is reserved for the GPS.
+    _serial = &Serial2;
     _rm = rm;
     _numberCount = 0;
     _mux = portMUX_INITIALIZER_UNLOCKED;
     memset(_numbers, 0, sizeof(_numbers));
+    _notifyBySms = true;
+    _notifyByCall = true;
+    _smsTemplate[0] = 0;
+    _simNumber[0] = 0;
     _alive = false;
     _sleepEnabled = false;
     _asleep = false;
@@ -45,14 +49,12 @@ void Sim800Manager::flushRx() {
     _rx[0] = 0;
 }
 
-// Collects modem output until a final result is recognised or the timeout expires.
-// `expect` (optional) is a substring that ends the wait early (e.g. the '>' SMS prompt).
 Sim800Manager::Result Sim800Manager::collect(uint32_t timeoutMs, const char* expect) {
     uint32_t start = millis();
     while ((uint32_t)(millis() - start) < timeoutMs) {
         bool got = false;
         while (_serial->available()) {
-            if (_rxLen >= sizeof(_rx) - 1) {                 // keep the tail, never overflow
+            if (_rxLen >= sizeof(_rx) - 1) {
                 size_t keep = sizeof(_rx) / 2;
                 memmove(_rx, _rx + (_rxLen - keep), keep);
                 _rxLen = keep;
@@ -66,7 +68,7 @@ Sim800Manager::Result Sim800Manager::collect(uint32_t timeoutMs, const char* exp
             if (expect && strstr(_rx, expect)) return R_EXPECT;
             ModemFinal f = modemFinalResult(_rx);
             if (f == MF_CME || f == MF_CMS) {
-                vTaskDelay(pdMS_TO_TICKS(40));               // let the error code digits arrive
+                vTaskDelay(pdMS_TO_TICKS(40));
                 while (_serial->available() && _rxLen < sizeof(_rx) - 1) _rx[_rxLen++] = (char)_serial->read();
                 _rx[_rxLen] = 0;
                 return f == MF_CMS ? R_CMS : R_CME;
@@ -89,7 +91,6 @@ Sim800Manager::Result Sim800Manager::exchange(const char* cmd, uint32_t timeoutM
 }
 
 void Sim800Manager::logFailure(const char* what, Result r) {
-    // trim CR/LF from the tail of the raw reply for a readable one-line log
     char tail[80];
     size_t n = _rxLen;
     size_t from = n > 70 ? n - 70 : 0;
@@ -104,7 +105,10 @@ void Sim800Manager::logFailure(const char* what, Result r) {
 
 bool Sim800Manager::probe(int tries, uint32_t perTryMs) {
     for (int i = 0; i < tries; i++) {
-        if (exchange("AT", perTryMs) == R_RESULT_OK) return true;
+        Result r = exchange("AT", perTryMs);
+        Serial.printf("[SIM800] probe %d -> %s (rxLen=%u, rx='%s')\n",
+                      i + 1, resultName(r), (unsigned)_rxLen, _rx);
+        if (r == R_RESULT_OK) return true;
     }
     return false;
 }
@@ -117,7 +121,7 @@ bool Sim800Manager::begin() {
     _serial->setRxBufferSize(1024);
     _serial->begin(9600, SERIAL_8N1, _rxPin, _txPin);
 
-    if (_rm) _rm->setModemDTR(false);     // DTR LOW: modem awake
+    if (_rm) _rm->setModemDTR(false);
     vTaskDelay(pdMS_TO_TICKS(300));
 
     _alive = probe(6, 500);
@@ -127,38 +131,31 @@ bool Sim800Manager::begin() {
         return false;
     }
 
-    exchange("ATE0", 1000);                       // no echo
-    if (exchange("AT+CMGF=1", 2000) != R_RESULT_OK) logFailure("AT+CMGF=1", R_ERROR);   // SMS text mode
+    exchange("ATE0", 1000);
+    if (exchange("AT+CMGF=1", 2000) != R_RESULT_OK) logFailure("AT+CMGF=1", R_ERROR);
     exchange("AT+CSCS=\"GSM\"", 2000);
 
     _simReady = simReady();
     readSignal();
     Serial.printf("[SIM800] up. SIM %s, CSQ=%d\n", _simReady ? "READY" : "NOT READY", _csq);
 
-    // Modem sleep through DTR (GPA6). Enabled only if the MCP23017 is present; if the DTR wire
-    // is missing the divider holds the line LOW and the modem just stays awake.
-    if (_rm && _rm->isMcpConnected() && exchange("AT+CSCLK=1", 1000) == R_RESULT_OK) {
-        _sleepEnabled = true;
-        sleepModem();
-    } else {
-        _sleepEnabled = false;
-        Serial.println("[SIM800] modem sleep disabled (no DTR control): modem stays awake");
-    }
+    // DTR is not wired on this build. Keep modem awake permanently so
+    // AT+CPIN? / AT+CREG? work consistently at boot and after wake.
+    _sleepEnabled = false;
+    _asleep = false;
+    Serial.println("[SIM800] modem sleep disabled (DTR not wired): modem stays awake");
     return true;
 }
-
 bool Sim800Manager::wakeModem() {
     if (_asleep && _rm) {
-        _rm->setModemDTR(false);                  // DTR LOW wakes the SIM800L
+        _rm->setModemDTR(false);
         vTaskDelay(pdMS_TO_TICKS(150));
     }
-    // AT until it answers (the first characters can be lost while the modem wakes)
     if (probe(5, 400)) {
         _asleep = false;
         _alive = true;
         return true;
     }
-    // One more DTR pulse in case it was left in an odd state, then give up on sleeping.
     if (_rm) {
         _rm->setModemDTR(true);
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -180,9 +177,9 @@ bool Sim800Manager::wakeModem() {
 }
 
 bool Sim800Manager::sleepModem() {
-    if (!_sleepEnabled || !_rm) return false;     // stay awake
+    if (!_sleepEnabled || !_rm) return false;
     vTaskDelay(pdMS_TO_TICKS(50));
-    bool ok = _rm->setModemDTR(true);             // DTR HIGH lets the modem enter slow-clock sleep
+    bool ok = _rm->setModemDTR(true);
     _asleep = ok;
     return ok;
 }
@@ -214,7 +211,7 @@ bool Sim800Manager::waitForNetwork(uint32_t timeoutMs) {
         if (exchange("AT+CREG?", 2000) == R_RESULT_OK && modemParseCreg(_rx, stat) && modemRegistered(stat)) {
             _registered = true;
             readSignal();
-            return true;                         // 1 = home network, 5 = roaming
+            return true;
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
@@ -234,15 +231,15 @@ bool Sim800Manager::sendSMS(const char* number, const char* text) {
     Result r = exchange(cmd, 5000, ">");
     if (r != R_EXPECT) {
         logFailure("AT+CMGS (no '>' prompt)", r);
-        _serial->write((uint8_t)27);              // ESC: cancel any half-open prompt
+        _serial->write((uint8_t)27);
         return false;
     }
 
     flushRx();
     _serial->print(text);
-    _serial->write((uint8_t)26);                  // Ctrl+Z: send
+    _serial->write((uint8_t)26);
 
-    r = collect(60000, nullptr);                  // the network can take a while
+    r = collect(60000, nullptr);
     bool sent = (r == R_RESULT_OK) && modemSmsConfirmed(_rx);
     if (!sent) logFailure("SMS submit", r);
     return sent;
@@ -271,23 +268,21 @@ Sim800Manager::CallResult Sim800Manager::dial(const char* number, uint32_t ringM
         if (exchange("AT+CLCC", 2000) != R_RESULT_OK) continue;
         int stat = -1;
         if (!modemParseClcc(_rx, stat)) {
-            if (seenCall) break;                  // the call is gone (rejected / hung up / dropped)
+            if (seenCall) break;
             continue;
         }
         seenCall = true;
         if (stat == 0) { best = CALL_ANSWERED; }
         else if (stat == 3 && best == CALL_FAILED) { best = CALL_RINGED; }
     }
-    exchange("ATH", 3000);                        // always hang up
+    exchange("ATH", 3000);
     return best;
 }
 
 // ------------------------------------------------------------------------------------------
-// Contacts
+// Contacts & config
 // ------------------------------------------------------------------------------------------
 
-// Digits with an optional leading '+', 5..20 characters. Anything else is rejected, so MQTT
-// data can never inject AT commands.
 bool Sim800Manager::validNumber(const String& s, char* out, size_t outSize) {
     String t = s;
     t.trim();
@@ -316,13 +311,32 @@ void Sim800Manager::updateContacts(String numbers[], int count) {
     Serial.printf("[SIM800] Contacts updated: %d number(s) accepted.\n", n);
 }
 
+void Sim800Manager::setNotifyMode(bool sms, bool call) {
+    _notifyBySms = sms;
+    _notifyByCall = call;
+    Serial.printf("[SIM800] Notify mode: SMS=%d Call=%d\n", (int)sms, (int)call);
+}
+
+void Sim800Manager::setSmsTemplate(const char* tmpl) {
+    if (!tmpl) { _smsTemplate[0] = 0; return; }
+    strncpy(_smsTemplate, tmpl, sizeof(_smsTemplate) - 1);
+    _smsTemplate[sizeof(_smsTemplate) - 1] = 0;
+    Serial.printf("[SIM800] SMS template set: '%s'\n", _smsTemplate);
+}
+
+void Sim800Manager::setSimNumber(const char* num) {
+    if (!num) { _simNumber[0] = 0; return; }
+    strncpy(_simNumber, num, sizeof(_simNumber) - 1);
+    _simNumber[sizeof(_simNumber) - 1] = 0;
+}
+
 // ------------------------------------------------------------------------------------------
 // Public workflows
 // ------------------------------------------------------------------------------------------
 
 Sim800Manager::EmergencyReport Sim800Manager::triggerEmergency(String busId, String lat, String lon) {
-    EmergencyReport rep = {false, false, 0, 0, CALL_FAILED, false};
-    _abort = false;                               // an emergency is never aborted
+    EmergencyReport rep = {false, false, 0, 0, CALL_FAILED, false, 0};
+    _abort = false;
 
     char nums[5][24];
     int count;
@@ -348,33 +362,54 @@ Sim800Manager::EmergencyReport Sim800Manager::triggerEmergency(String busId, Str
     }
     rep.networkOk = true;
 
-    // SMS text: keep the established format, plus an explicit note when there is no GPS fix.
-    char text[160];
-    bool noLoc = (lat == "0.0" && lon == "0.0");
+    // Compose SMS body: <template or "EMERGENCY"> + "\nBus: <id>\nLat: <lat>, Lng: <lon>"
     String safeBus;
     for (size_t i = 0; i < busId.length() && i < 16; i++) {
         char c = busId[i];
         if (isalnum((unsigned char)c) || c == '-' || c == '_') safeBus += c;
     }
-    if (noLoc) snprintf(text, sizeof(text), "EMERGENCY: Bus %s (GPS fix unavailable)", safeBus.c_str());
-    else       snprintf(text, sizeof(text), "EMERGENCY: Bus %s at %s,%s", safeBus.c_str(), lat.c_str(), lon.c_str());
+    bool noLoc = (lat == "0.0" && lon == "0.0");
+    const char* baseText = (_smsTemplate[0] != 0) ? _smsTemplate : "EMERGENCY";
+    char text[180];
+    if (noLoc) snprintf(text, sizeof(text), "%s\nBus: %s\nLocation: GPS unavailable", baseText, safeBus.c_str());
+    else       snprintf(text, sizeof(text), "%s\nBus: %s\nLat: %s, Lng: %s", baseText, safeBus.c_str(), lat.c_str(), lon.c_str());
 
-    for (int i = 0; i < count; i++) {
-        bool ok = false;
-        for (int attempt = 1; attempt <= 2 && !ok; attempt++) {
-            Serial.printf("[SIM800] SMS to contact %d (attempt %d)\n", i + 1, attempt);
-            ok = sendSMS(nums[i], text);
-            if (!ok) vTaskDelay(pdMS_TO_TICKS(1500));
+    // 1) SMS to ALL contacts (if enabled)
+    if (_notifyBySms) {
+        for (int i = 0; i < count; i++) {
+            bool ok = false;
+            for (int attempt = 1; attempt <= 2 && !ok; attempt++) {
+                Serial.printf("[SIM800] SMS to contact %d (attempt %d)\n", i + 1, attempt);
+                ok = sendSMS(nums[i], text);
+                if (!ok) vTaskDelay(pdMS_TO_TICKS(1500));
+            }
+            if (ok) { rep.smsSent++; _smsOk++; Serial.printf("[SIM800] SMS to contact %d CONFIRMED (+CMGS)\n", i + 1); }
+            else    { _smsFail++; Serial.printf("[SIM800] SMS to contact %d NOT confirmed\n", i + 1); }
         }
-        if (ok) { rep.smsSent++; _smsOk++; Serial.printf("[SIM800] SMS to contact %d CONFIRMED (+CMGS)\n", i + 1); }
-        else    { _smsFail++; Serial.printf("[SIM800] SMS to contact %d NOT confirmed\n", i + 1); }
+    } else {
+        Serial.println("[SIM800] SMS disabled by config");
     }
 
-    Serial.println("[SIM800] Calling primary contact");
-    rep.call = dial(nums[0], 20000);
-    if (rep.call == CALL_FAILED) _callFail++; else _callOk++;
-    Serial.printf("[SIM800] call result: %s\n",
-                  rep.call == CALL_ANSWERED ? "ANSWERED" : rep.call == CALL_RINGED ? "RINGED (not answered)" : "FAILED");
+    // 2) Sequential call fallback #1 -> #2 -> ... with 30 s ring each (if enabled)
+    if (_notifyByCall) {
+        for (int i = 0; i < count; i++) {
+            Serial.printf("[SIM800] Calling contact %d\n", i + 1);
+            rep.callTried++;
+            CallResult c = dial(nums[i], 30000);   // 30 s per number
+            rep.call = c;
+            if (c != CALL_FAILED) {
+                _callOk++;
+                Serial.printf("[SIM800] Call to contact %d result: %s\n", i + 1,
+                              c == CALL_ANSWERED ? "ANSWERED" : "RINGED (not answered)");
+                break;                             // stop on first non-failed
+            } else {
+                _callFail++;
+                Serial.printf("[SIM800] Call to contact %d FAILED; trying next\n", i + 1);
+            }
+        }
+    } else {
+        Serial.println("[SIM800] Call disabled by config");
+    }
 
     sleepModem();
     return rep;
@@ -400,10 +435,13 @@ bool Sim800Manager::makeAdminCall(String phoneNumber) {
 }
 
 String Sim800Manager::diagLine() {
-    char b[160];
-    snprintf(b, sizeof(b), "alive=%d sim=%d reg=%d csq=%d sleep=%d(asleep=%d) sms ok/fail=%lu/%lu call ok/fail=%lu/%lu atTimeouts=%lu",
+    char b[200];
+    snprintf(b, sizeof(b),
+             "alive=%d sim=%d reg=%d csq=%d sleep=%d(asleep=%d) notify s/c=%d/%d sim#=%s sms ok/fail=%lu/%lu call ok/fail=%lu/%lu atTimeouts=%lu",
              (int)_alive, (int)_simReady, (int)_registered, _csq, (int)_sleepEnabled, (int)_asleep,
-             (unsigned long)_smsOk, (unsigned long)_smsFail, (unsigned long)_callOk, (unsigned long)_callFail,
+             (int)_notifyBySms, (int)_notifyByCall, _simNumber[0] ? _simNumber : "-",
+             (unsigned long)_smsOk, (unsigned long)_smsFail,
+             (unsigned long)_callOk, (unsigned long)_callFail,
              (unsigned long)_atTimeouts);
     return String(b);
 }

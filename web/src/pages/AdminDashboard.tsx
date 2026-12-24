@@ -1,7 +1,10 @@
 import { useState, useEffect, useRef } from "react";
 import Layout from "../components/Layout";
 import LiveMap from "../components/LiveMap";
-import { AlertTriangle, Map as MapIcon, X, Camera, Mic, Square, Bus, Trash2, Wifi, UserPlus, Users, Eye, EyeOff, Clock, Volume2 } from "lucide-react";
+import {
+  AlertTriangle, Map as MapIcon, X, Camera, Mic, Square, Bus, Trash2,
+  Wifi, UserPlus, Users, Eye, EyeOff, Clock, Volume2
+} from "lucide-react";
 import { ChevronLeft, ChevronRight, Download, RotateCcw } from "lucide-react";
 import { getFirestore, collection, onSnapshot, query, where, doc, deleteDoc } from "firebase/firestore";
 import { connectFirestoreEmulator } from "firebase/firestore";
@@ -14,18 +17,25 @@ import toast from "react-hot-toast";
 import { useAuth } from "../context/AuthContext";
 import { auth } from "../firebase";
 
-// Fix Leaflet icons
+// Fix Leaflet default marker icons (only once, for all maps)
 import icon from 'leaflet/dist/images/marker-icon.png';
 import iconShadow from 'leaflet/dist/images/marker-shadow.png';
 
 let DefaultIcon = L.icon({ iconUrl: icon, shadowUrl: iconShadow, iconSize: [25, 41], iconAnchor: [12, 41] });
 L.Marker.prototype.options.icon = DefaultIcon;
 
+// Local emulators (dev only)
 const db = getFirestore();
 connectFirestoreEmulator(db, "127.0.0.1", 8080);
 
 const storage = getStorage();
 connectStorageEmulator(storage, "127.0.0.1", 9199);
+
+/* ============================================================
+   HELPERS
+   - formatTTL: "expires in Xh Ym" for voice broadcasts
+   - isValidBdPhone: accepts 01XXXXXXXXX (11 digits) or +8801XXXXXXXXX
+   ============================================================ */
 
 function formatTTL(expiresAtIso: string): string {
   if (!expiresAtIso) return "";
@@ -37,27 +47,41 @@ function formatTTL(expiresAtIso: string): string {
   return h > 0 ? `expires in ${h}h ${m}m` : `expires in ${m}m`;
 }
 
+// Bangladesh mobile number validation
+function isValidBdPhone(raw: string): boolean {
+  const s = raw.trim();
+  if (!s) return true; // empty allowed; caller decides
+  if (!/^\+?[0-9]+$/.test(s)) return false;
+  let digits = s.startsWith("+880") ? "0" + s.slice(4) : s.startsWith("880") ? "0" + s.slice(3) : s;
+  return /^01[0-9]{9}$/.test(digits);
+}
+
+/* ============================================================
+   ADMIN DASHBOARD
+   Tabs: dashboard | trips | emergency | buses | staff | map | camera | audio
+   ============================================================ */
+
 export default function AdminDashboard() {
   const { user } = useAuth();
   const [activeTab, setActiveTab] = useState("dashboard");
+
+  /* ---------- DASHBOARD / TRIPS / EMERGENCIES DATA ---------- */
   const [events, setEvents] = useState<any[]>([]);
   const [emergencies, setEmergencies] = useState<any[]>([]);
   const [allTrips, setAllTrips] = useState<any[]>([]);
   const [openMapFor, setOpenMapFor] = useState<string | null>(null);
 
-  // Buses State
+  /* ---------- BUSES + SELECTORS ---------- */
   const [allBuses, setAllBuses] = useState<any[]>([]);
   const [selectedBusId, setSelectedBusId] = useState<string | null>(null);
-
-  // Map / Camera / Audio Bus Selectors
   const [mapBusId, setMapBusId] = useState<string>("");
   const [cameraBusId, setCameraBusId] = useState<string>("");
   const [audioBusId, setAudioBusId] = useState<string>("");
 
-  // Active trip map (busId -> true if IN_PROGRESS)
+  /* ---------- TRIP GATE (busId -> active?) ---------- */
   const [activeTripBusIds, setActiveTripBusIds] = useState<Record<string, boolean>>({});
 
-  // Fleet Setup Form State
+  /* ---------- FLEET SETUP FORM (Manage Buses) ---------- */
   const [busName, setBusName] = useState("");
   const [busIp, setBusIp] = useState("");
   const [route, setRoute] = useState("");
@@ -66,8 +90,12 @@ export default function AdminDashboard() {
   const [helperName, setHelperName] = useState("");
   const [helperPhone, setHelperPhone] = useState("");
   const [emergencyContacts, setEmergencyContacts] = useState<string[]>([]);
+  const [simNumber, setSimNumber] = useState("");
+  const [emergencySmsText, setEmergencySmsText] = useState("");
+  const [notifyBySms, setNotifyBySms] = useState(true);
+  const [notifyByCall, setNotifyByCall] = useState(true);
 
-  // Staff Management State
+  /* ---------- STAFF MANAGEMENT ---------- */
   const [staffList, setStaffList] = useState<any[]>([]);
   const [newStaffName, setNewStaffName] = useState("");
   const [newStaffEmail, setNewStaffEmail] = useState("");
@@ -75,17 +103,17 @@ export default function AdminDashboard() {
   const [newStaffBusId, setNewStaffBusId] = useState("");
   const [showStaffPassword, setShowStaffPassword] = useState(false);
 
-  // Voice / Audio State
+  /* ---------- VOICE / AUDIO ---------- */
   const [broadcasts, setBroadcasts] = useState<any[]>([]);
   const [voiceRequests, setVoiceRequests] = useState<any[]>([]);
   const [listeningForBus, setListeningForBus] = useState(false);
   const [voiceUrls, setVoiceUrls] = useState<Record<string, string>>({});
   const listenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Audio recording state
+  // Recording state (Speak to Bus)
   const [isRecording, setIsRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
-  const recordSecondsRef = useRef<number>(0);   // real-time ref (fixes 1s bug)
+  const recordSecondsRef = useRef<number>(0);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const recordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -98,11 +126,15 @@ export default function AdminDashboard() {
     localStorage.setItem("adminMaxRecordSec", String(maxRecordSeconds));
   }, [maxRecordSeconds]);
 
-  // Trip Attendance view
+  /* ---------- TRIP ATTENDANCE VIEWER ---------- */
   const [viewingTripId, setViewingTripId] = useState<string | null>(null);
   const [viewingTripEvents, setViewingTripEvents] = useState<any[]>([]);
 
-  // 1. Attendance
+  /* ============================================================
+     FIRESTORE LISTENERS
+     ============================================================ */
+
+  // 1) Attendance (dashboard + trip detail)
   useEffect(() => {
     const unsubscribe = onSnapshot(collection(db, "tripAttendance"), (snapshot) => {
       const eventList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }))
@@ -112,7 +144,7 @@ export default function AdminDashboard() {
     return () => unsubscribe();
   }, []);
 
-  // 2. Emergencies
+  // 2) Active emergencies
   useEffect(() => {
     const q = query(collection(db, "emergencyEvents"), where("status", "==", "ACTIVE"));
     const unsub = onSnapshot(q, (snapshot) => {
@@ -123,7 +155,7 @@ export default function AdminDashboard() {
     return () => unsub();
   }, []);
 
-  // 3. Trips (all for history)
+  // 3) All trips (history)
   useEffect(() => {
     const unsub = onSnapshot(collection(db, "trips"), (snapshot) => {
       const list = snapshot.docs.map(d => ({ id: d.id, ...d.data() }))
@@ -133,7 +165,7 @@ export default function AdminDashboard() {
     return () => unsub();
   }, []);
 
-  // 3B. Active trips map (for Trip Gate)
+  // 3B) Active trips (Trip Gate for Speak/Listen/Camera)
   useEffect(() => {
     const q = query(collection(db, "trips"), where("status", "==", "IN_PROGRESS"));
     const unsub = onSnapshot(q, (snapshot) => {
@@ -147,7 +179,7 @@ export default function AdminDashboard() {
     return () => unsub();
   }, []);
 
-  // 4. Staff
+  // 4) Operators (staff)
   useEffect(() => {
     const q = query(collection(db, "users"), where("role", "==", "operator"));
     const unsub = onSnapshot(q, (snapshot) => {
@@ -157,7 +189,7 @@ export default function AdminDashboard() {
     return () => unsub();
   }, []);
 
-  // 5A. Broadcasts (Admin -> Bus)
+  // 5A) Broadcasts (Admin -> Bus) for selected audioBusId
   useEffect(() => {
     if (!audioBusId) { setBroadcasts([]); return; }
     const q = query(collection(db, "audioBroadcasts"), where("busId", "==", audioBusId));
@@ -171,7 +203,7 @@ export default function AdminDashboard() {
     return () => unsub();
   }, [audioBusId]);
 
-  // 5B. Voice Requests (Bus -> Admin)
+  // 5B) Voice Requests (Bus -> Admin) for selected audioBusId
   useEffect(() => {
     if (!audioBusId) { setVoiceRequests([]); return; }
     const q = query(
@@ -193,7 +225,7 @@ export default function AdminDashboard() {
     return () => unsub();
   }, [audioBusId]);
 
-  // 6. Clear listen timeout when recording arrives
+  // 6) When a new recording arrives during "Listen to Bus", stop waiting
   useEffect(() => {
     if (voiceRequests.length > 0 && listeningForBus) {
       if (listenTimerRef.current) {
@@ -206,7 +238,11 @@ export default function AdminDashboard() {
     }
   }, [voiceRequests, listeningForBus]);
 
-  // 7. Fetch ALL Buses
+  /* ============================================================
+     API / DATA LOADERS
+     ============================================================ */
+
+  // 7) Fetch ALL buses (used for Manage Buses, map, camera, audio selectors)
   const fetchAllBuses = () => {
     fetch("http://localhost:5000/api/trips/buses")
       .then(res => {
@@ -229,7 +265,7 @@ export default function AdminDashboard() {
   };
   useEffect(() => { fetchAllBuses(); }, []);
 
-  // 8. Load Fleet Setup
+  // 8) Load full Fleet Setup when a bus is selected
   useEffect(() => {
     if (!selectedBusId) return;
     fetch(`http://localhost:5000/api/trips/setup/${selectedBusId}`)
@@ -243,33 +279,74 @@ export default function AdminDashboard() {
           setDriverPhone(data.driverPhone || "");
           setHelperName(data.helperName || "");
           setHelperPhone(data.helperPhone || "");
-          setEmergencyContacts(data.emergencyContacts || [""]);
+          setEmergencyContacts(data.emergencyContacts && data.emergencyContacts.length ? data.emergencyContacts : [""]);
+          setSimNumber(data.simNumber || "");
+          setEmergencySmsText(data.emergencySmsText || "");
+          setNotifyBySms(data.notifyBySms !== false);
+          setNotifyByCall(data.notifyByCall !== false);
         } else {
           setBusName(""); setBusIp("Waiting for connection..."); setRoute("");
           setDriverName(""); setDriverPhone(""); setHelperName(""); setHelperPhone("");
           setEmergencyContacts([""]);
+          setSimNumber(""); setEmergencySmsText("");
+          setNotifyBySms(true); setNotifyByCall(true);
         }
       })
       .catch(() => setEmergencyContacts([""]));
   }, [selectedBusId]);
 
+  /* ============================================================
+     MANAGE BUSES: SAVE FLEET SETUP
+     Validates SIM + contacts + SMS text, then POSTs /api/trips/setup
+     ============================================================ */
   const saveFleetSetup = async () => {
     if (!selectedBusId) return toast.error("No bus selected");
+
+    if (simNumber.trim() !== "" && !isValidBdPhone(simNumber)) {
+      return toast.error("Invalid SIM number (use 01XXXXXXXXX or +8801XXXXXXXXX)");
+    }
+
     const filteredNumbers = emergencyContacts.filter(n => n.trim() !== "");
+    for (const n of filteredNumbers) {
+      if (!isValidBdPhone(n)) {
+        return toast.error(`Invalid emergency contact: ${n}`);
+      }
+    }
+
+    const smsText = emergencySmsText.trim();
+    if (smsText.length > 80) {
+      return toast.error("Emergency SMS text must be ≤ 80 characters");
+    }
+
     const loading = toast.loading("Saving bus setup...");
     try {
-      await fetch("http://localhost:5000/api/trips/setup", {
+      const res = await fetch("http://localhost:5000/api/trips/setup", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ busId: selectedBusId, busName, route, driverName, driverPhone, helperName, helperPhone, emergencyContacts: filteredNumbers })
+        body: JSON.stringify({
+          busId: selectedBusId,
+          busName, route, driverName, driverPhone, helperName, helperPhone,
+          emergencyContacts: filteredNumbers,
+          simNumber: simNumber.trim(),
+          emergencySmsText: smsText,
+          notifyBySms, notifyByCall
+        })
       });
-      toast.success("Bus setup saved successfully!", { id: loading });
-      fetchAllBuses();
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        toast.success("Bus setup saved successfully!", { id: loading });
+        fetchAllBuses();
+      } else {
+        toast.error(data.error || `Failed (HTTP ${res.status})`, { id: loading });
+      }
     } catch (err) {
       toast.error("Failed to save setup", { id: loading });
     }
   };
 
+  /* ============================================================
+     STAFF MANAGEMENT
+     ============================================================ */
   const handleCreateStaff = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newStaffEmail || !newStaffPassword || !newStaffBusId) return toast.error("Please fill all fields");
@@ -300,6 +377,9 @@ export default function AdminDashboard() {
     catch { toast.error("Failed to delete staff"); }
   };
 
+  /* ============================================================
+     BUSES: CREATE / DELETE
+     ============================================================ */
   const handleCreateNewBus = () => {
     let highestNum = 0;
     allBuses.forEach(b => {
@@ -323,6 +403,9 @@ export default function AdminDashboard() {
     } catch { toast.error("Failed to delete bus"); }
   };
 
+  /* ============================================================
+     TRIPS: VIEW ATTENDANCE FOR A SPECIFIC TRIP
+     ============================================================ */
   const handleViewTrip = (tripId: string) => {
     setViewingTripId(tripId);
     const q = query(collection(db, "tripAttendance"), where("tripId", "==", tripId));
@@ -334,12 +417,16 @@ export default function AdminDashboard() {
     return () => unsub();
   };
 
+  /* ============================================================
+     COMMON HELPERS
+     ============================================================ */
   const getBusName = (busId: string) => {
     if (!busId) return "Not Assigned";
     const bus = allBuses.find(b => b.busId === busId);
     return bus ? bus.busName || "Unnamed" : busId;
   };
 
+  // Trip Gate: Speak / Listen / Camera require an active trip on that bus
   const requireActiveTrip = (busId: string) => {
     if (!busId) {
       toast.error("Select a bus first");
@@ -352,7 +439,9 @@ export default function AdminDashboard() {
     return true;
   };
 
-  // --- Listen to Bus ---
+  /* ============================================================
+     VOICE: LISTEN TO BUS (request a live recording)
+     ============================================================ */
   const handleListenToBus = async () => {
     if (!requireActiveTrip(audioBusId)) return;
     setListeningForBus(true);
@@ -382,7 +471,10 @@ export default function AdminDashboard() {
     }
   };
 
-  // --- Speak to Bus Recording ---
+  /* ============================================================
+     VOICE: SPEAK TO BUS (record and broadcast to speaker)
+     durationAtStop uses recordSecondsRef (real-time) -> fixes 1s bug
+     ============================================================ */
   const stopRecording = () => {
     if (recordTimerRef.current) { clearInterval(recordTimerRef.current); recordTimerRef.current = null; }
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
@@ -445,7 +537,9 @@ export default function AdminDashboard() {
     }
   };
 
-  // --- Delete helpers ---
+  /* ============================================================
+     VOICE: DELETE / CLEAR
+     ============================================================ */
   const handleDeleteBroadcast = async (id: string) => {
     if (!window.confirm(`Delete this voice message for ${getBusName(audioBusId)}?`)) return;
     const t = toast.loading("Deleting voice message...");
@@ -490,12 +584,16 @@ export default function AdminDashboard() {
     } catch { toast.error("Network error", { id: t }); }
   };
 
+  /* ============================================================
+     RENDER
+     ============================================================ */
   return (
     <Layout activeTab={activeTab} setActiveTab={setActiveTab}>
 
-      {/* ========================================== */}
-      {/* DASHBOARD TAB */}
-      {/* ========================================== */}
+      {/* ============================================================
+          DASHBOARD TAB
+          - 4 summary cards + recent RFID scans table
+         ============================================================ */}
       {activeTab === "dashboard" && (
         <div>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 24, marginBottom: 32 }}>
@@ -553,9 +651,10 @@ export default function AdminDashboard() {
         </div>
       )}
 
-      {/* ========================================== */}
-      {/* TRIPS & ATTENDANCE TAB */}
-      {/* ========================================== */}
+      {/* ============================================================
+          TRIPS & ATTENDANCE TAB
+          - Trip history table (click a row to see that trip's attendance)
+         ============================================================ */}
       {activeTab === "trips" && (
         <div style={{ background: "white", padding: 32, borderRadius: 12 }}>
           <h2 style={{ marginTop: 0 }}>Trip History</h2>
@@ -638,9 +737,10 @@ export default function AdminDashboard() {
         </div>
       )}
 
-      {/* ========================================== */}
-      {/* EMERGENCY TAB */}
-      {/* ========================================== */}
+      {/* ============================================================
+          EMERGENCY TAB
+          - Active emergencies, alert delivery, resolve/call buttons, map
+         ============================================================ */}
       {activeTab === "emergency" && (
         <div>
           <h3 style={{ marginTop: 0 }}>Active Emergencies</h3>
@@ -661,7 +761,7 @@ export default function AdminDashboard() {
                   
                   <div style={{ background: "white", padding: 12, borderRadius: 6, marginBottom: 16 }}>
                     <p style={{ margin: 0, fontSize: 14, color: "#b91c1c" }}>
-                      <strong>Alert Delivery:</strong> {em.deliveryState === "delivered" ? "✅ SMS sent to all contacts and Call connected to Primary." : "Cellular notification is not configured or has not been verified."}
+                      <strong>Alert Delivery:</strong> {em.deliveryState === "delivered" ? "✅ SMS sent to all contacts and Call connected." : "Cellular notification is not configured or has not been verified."}
                     </p>
                   </div>
 
@@ -735,11 +835,14 @@ export default function AdminDashboard() {
         </div>
       )}
 
-      {/* ========================================== */}
-      {/* MANAGE BUSES TAB */}
-      {/* ========================================== */}
+      {/* ============================================================
+          MANAGE BUSES TAB
+          Left: bus list (shows SIM per bus)
+          Right: Setup panel (identity, driver/helper, notification settings, contacts)
+         ============================================================ */}
       {activeTab === "buses" && (
         <div style={{ display: "grid", gridTemplateColumns: "300px 1fr", gap: 24 }}>
+          {/* LEFT: BUS LIST */}
           <div style={{ background: "white", padding: 24, borderRadius: 12, boxShadow: "0 1px 3px rgb(0 0 0 / 0.1)" }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
               <h3 style={{ margin: 0 }}>Buses</h3>
@@ -758,13 +861,19 @@ export default function AdminDashboard() {
                   fontWeight: selectedBusId === bus.busId ? "bold" : "normal" 
                 }}
               >
-                <span>{bus.busName || "Unnamed"} ({bus.busId})</span>
+                <div>
+                  <div>{bus.busName || "Unnamed"} ({bus.busId})</div>
+                  <div style={{ fontSize: 12, color: "#64748b", fontWeight: 500 }}>
+                    SIM: {bus.simNumber || "Not set"}
+                  </div>
+                </div>
                 <Trash2 size={16} onClick={(e) => handleDeleteBus(bus.busId, e)} style={{ color: "#ef4444", cursor: "pointer" }} />
               </div>
             ))}
             {allBuses.length === 0 && <p style={{ color: "#64748b", fontSize: 14 }}>No buses yet. Click + to add.</p>}
           </div>
 
+          {/* RIGHT: SETUP PANEL */}
           <div style={{ background: "white", padding: 32, borderRadius: 12 }}>
             {!selectedBusId ? (
               <div style={{ textAlign: "center", color: "#64748b", padding: 48 }}>
@@ -774,6 +883,8 @@ export default function AdminDashboard() {
             ) : (
               <>
                 <h2 style={{ marginTop: 0 }}>Setup: {selectedBusId}</h2>
+
+                {/* DEVICE IP ADDRESS */}
                 <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "12px 16px", background: "#f0fdf4", border: "1px solid #bbf7d0", borderRadius: 8, marginBottom: 24 }}>
                   <Wifi size={20} color="#166534" />
                   <div>
@@ -787,6 +898,7 @@ export default function AdminDashboard() {
                   )}
                 </div>
 
+                {/* BUS IDENTITY & ROUTE */}
                 <div style={{ marginTop: 24, marginBottom: 24, padding: 24, background: "#f8fafc", borderRadius: 8, border: "1px solid #e2e8f0" }}>
                   <h3 style={{ marginTop: 0, color: "#0f172a" }}>Bus Identity & Route</h3>
                   <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
@@ -795,6 +907,7 @@ export default function AdminDashboard() {
                   </div>
                 </div>
 
+                {/* DRIVER + HELPER */}
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 24 }}>
                   <div style={{ padding: 24, background: "#f8fafc", borderRadius: 8, border: "1px solid #e2e8f0" }}>
                     <h3 style={{ marginTop: 0, color: "#0f172a" }}>Bus Driver</h3>
@@ -813,9 +926,79 @@ export default function AdminDashboard() {
                   </div>
                 </div>
 
+                {/* ============================================================
+                    EMERGENCY NOTIFICATION SETTINGS (per-bus config)
+                    - SIM number: BD-format (01XXXXXXXXX or +8801XXXXXXXXX)
+                    - Emergency SMS text: ≤80 chars, empty -> default "EMERGENCY"
+                    - SMS / Call checkboxes (default both ON)
+                    - Stored in Firestore buses/{busId}, MQTT to ESP32 /contacts
+                   ============================================================ */}
+                <div style={{ marginTop: 24, padding: 24, background: "#f8fafc", borderRadius: 8, border: "1px solid #e2e8f0" }}>
+                  <h3 style={{ marginTop: 0, color: "#0f172a" }}>Emergency Notification Settings</h3>
+
+                  <div style={{ marginBottom: 16 }}>
+                    <label style={{ display: "block", fontSize: 13, fontWeight: 600, color: "#334155", marginBottom: 6 }}>
+                      SIM Number (this bus's GSM modem)
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="01XXXXXXXXX (11 digits)"
+                      value={simNumber}
+                      onChange={e => setSimNumber(e.target.value)}
+                      style={{ width: "100%", maxWidth: 360, padding: 10, borderRadius: 6, border: "1px solid #cbd5e1", boxSizing: "border-box" }}
+                    />
+                  </div>
+
+                  <div style={{ marginBottom: 16 }}>
+                    <label style={{ display: "block", fontSize: 13, fontWeight: 600, color: "#334155", marginBottom: 6 }}>
+                      Emergency SMS Text (max 80 chars)
+                    </label>
+                    <input
+                      type="text"
+                      placeholder='e.g. "Help! Emergency on bus" (empty → default "EMERGENCY")'
+                      value={emergencySmsText}
+                      onChange={e => setEmergencySmsText(e.target.value)}
+                      maxLength={80}
+                      style={{ width: "100%", maxWidth: 520, padding: 10, borderRadius: 6, border: "1px solid #cbd5e1", boxSizing: "border-box" }}
+                    />
+                  </div>
+
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 15, fontWeight: 500 }}>
+                      <input
+                        type="checkbox"
+                        checked={notifyBySms}
+                        onChange={e => setNotifyBySms(e.target.checked)}
+                        style={{ width: 18, height: 18, accentColor: "#3b82f6" }}
+                      />
+                      Send SMS to all emergency contacts
+                    </label>
+                    <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 15, fontWeight: 500 }}>
+                      <input
+                        type="checkbox"
+                        checked={notifyByCall}
+                        onChange={e => setNotifyByCall(e.target.checked)}
+                        style={{ width: 18, height: 18, accentColor: "#3b82f6" }}
+                      />
+                      Call contacts in order (primary first, then optional)
+                    </label>
+                    <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>
+                      If both boxes are unchecked, the bus will not send SMS or call on emergency.
+                    </div>
+                  </div>
+                </div>
+
+                {/* ============================================================
+                    EMERGENCY CONTACTS BOX
+                    - Up to 5 BD-format numbers (01XXXXXXXXX or +8801XXXXXXXXX)
+                    - #1 is primary (SMS goes to all; call rolls #1 -> #2 -> #3 …)
+                    - Backend validates & publishes MQTT /contacts
+                   ============================================================ */}
                 <div style={{ marginTop: 24, padding: 24, background: "#f8fafc", borderRadius: 8, border: "1px solid #e2e8f0" }}>
                   <h3 style={{ marginTop: 0, color: "#0f172a" }}>Emergency Contacts (Admin)</h3>
-                  <p style={{ color: "#64748b", fontSize: 14, marginBottom: 16 }}>When the emergency button is pressed, an SMS goes to ALL these numbers, and a call goes to the Primary number.</p>
+                  <p style={{ color: "#64748b", fontSize: 14, marginBottom: 16 }}>
+                    First number is primary. Max 5 numbers.
+                  </p>
                   {emergencyContacts.map((num, index) => (
                     <div key={index} style={{ display: "flex", gap: 12, marginBottom: 8 }}>
                       <input 
@@ -826,7 +1009,7 @@ export default function AdminDashboard() {
                           newNums[index] = e.target.value;
                           setEmergencyContacts(newNums);
                         }}
-                        placeholder={index === 0 ? "Primary Emergency Number (+880...)" : `Optional Number ${index}`}
+                        placeholder={index === 0 ? "Primary: 01XXXXXXXXX" : `Optional ${index}: 01XXXXXXXXX`}
                         style={{ padding: 10, border: "1px solid #cbd5e1", borderRadius: 6, flex: 1 }}
                       />
                       {index > 0 && (
@@ -836,9 +1019,11 @@ export default function AdminDashboard() {
                       )}
                     </div>
                   ))}
-                  <button onClick={() => setEmergencyContacts([...emergencyContacts, ""])} style={{ marginTop: 8, padding: "8px 16px", background: "#e2e8f0", border: "none", borderRadius: 6, cursor: "pointer", fontWeight: "bold" }}>
-                    + Add Optional Number
-                  </button>
+                  {emergencyContacts.length < 5 && (
+                    <button onClick={() => setEmergencyContacts([...emergencyContacts, ""])} style={{ marginTop: 8, padding: "8px 16px", background: "#e2e8f0", border: "none", borderRadius: 6, cursor: "pointer", fontWeight: "bold" }}>
+                      + Add Optional Number
+                    </button>
+                  )}
                 </div>
 
                 <div style={{ marginTop: 24, display: "flex", justifyContent: "flex-end" }}>
@@ -852,9 +1037,11 @@ export default function AdminDashboard() {
         </div>
       )}
 
-      {/* ========================================== */}
-      {/* STAFF MANAGEMENT TAB */}
-      {/* ========================================== */}
+      {/* ============================================================
+          STAFF MANAGEMENT TAB
+          - Create operator account (admin-only endpoint)
+          - List / delete operators
+         ============================================================ */}
       {activeTab === "staff" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 24 }}>
           <div style={{ background: "white", padding: 32, borderRadius: 12 }}>
@@ -929,9 +1116,9 @@ export default function AdminDashboard() {
         </div>
       )}
 
-      {/* ========================================== */}
-      {/* LIVE MAP TAB */}
-      {/* ========================================== */}
+      {/* ============================================================
+          LIVE MAP TAB
+         ============================================================ */}
       {activeTab === "map" && (
         <div style={{ padding: "32px 32px 0 32px" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
@@ -945,9 +1132,9 @@ export default function AdminDashboard() {
         </div>
       )}
 
-      {/* ========================================== */}
-      {/* CAMERA TAB */}
-      {/* ========================================== */}
+      {/* ============================================================
+          CAMERA TAB (Trip Gate enforced)
+         ============================================================ */}
       {activeTab === "camera" && (
         <div style={{ background: "white", padding: 32, borderRadius: 12 }}>
           <h2 style={{ marginTop: 0 }}>Capture Photo</h2>
@@ -981,9 +1168,13 @@ export default function AdminDashboard() {
         </div>
       )}
 
-      {/* ========================================== */}
-      {/* AUDIO TAB (Voice Messages - Multi-Bus) */}
-      {/* ========================================== */}
+      {/* ============================================================
+          VOICE & MESSAGES TAB
+          - Shared bus selector (drives Speak + Listen + Recent lists)
+          - Section 1: Speak to Bus (record 10..60 s, broadcast to speaker)
+          - Section 2: Listen to Bus (request 30 s recording + inbox)
+          - Trip Gate: both require active trip on selected bus
+         ============================================================ */}
       {activeTab === "audio" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 24 }}>
 
@@ -1171,6 +1362,12 @@ export default function AdminDashboard() {
   );
 }
 
+/* ============================================================
+   PHOTO GALLERY (Camera tab)
+   - Listens to capturePhotoRequests where status=STORED, busId=selected
+   - Loads photos from Storage photos/{id}.jpg
+   - Supports next/prev, download single/all, delete single/all, reset
+   ============================================================ */
 function PhotoGallery({ selectedBusId, busName }: { selectedBusId: string, busName: string }) {
   const [photos, setPhotos] = useState<any[]>([]);
   const [currentIndex, setCurrentIndex] = useState(0);

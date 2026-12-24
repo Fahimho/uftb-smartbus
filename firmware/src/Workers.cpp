@@ -8,7 +8,7 @@ static const uint32_t PENDING_ATT_RETRY  = 15000;
 static const uint32_t PENDING_ATT_MAXAGE = 10UL * 60UL * 1000UL;
 static const uint32_t RECOVERY_FIRST_MS  = 60000;
 static const uint32_t RECOVERY_MAX_MS    = 30UL * 60UL * 1000UL;
-static const uint32_t TRIP_SYNC_PERIOD   = 5000;          // poll backend for active trip every 5 s
+static const uint32_t TRIP_SYNC_PERIOD   = 5000;
 
 static bool safeAudioPath(const char* p) {
     if (!p || strncmp(p, "audio/", 6) != 0) return false;
@@ -36,6 +36,21 @@ static void copyStr(char* dst, size_t n, const char* src) {
     if (!n) return;
     strncpy(dst, src ? src : "", n - 1);
     dst[n - 1] = 0;
+}
+
+// Find a JSON boolean by key (true/false). Returns defaultValue if key absent.
+static bool jsonFindBool(const char* json, const char* key, bool defaultValue) {
+    if (!json || !key) return defaultValue;
+    String pat = String("\"") + key + "\"";
+    int pos = String(json).indexOf(pat);
+    if (pos < 0) return defaultValue;
+    int colon = String(json).indexOf(':', pos + pat.length());
+    if (colon < 0) return defaultValue;
+    int i = colon + 1;
+    while (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n') i++;
+    if (strncmp(json + i, "true", 4) == 0) return true;
+    if (strncmp(json + i, "false", 5) == 0) return false;
+    return defaultValue;
 }
 
 Workers::Workers(NetworkManager& net, Sim800Manager& gsm, SDManager& sd, AudioOut& audio)
@@ -274,11 +289,33 @@ void Workers::registerCallbacks() {
     });
 
     _net.setContactsUpdateCallback([this](String payload) {
+        // contacts numbers array
         char items[5][24];
         int n = jsonFindStringArray(payload.c_str(), "numbers", &items[0][0], sizeof(items[0]), 5);
         String nums[5];
         for (int i = 0; i < n; i++) nums[i] = String(items[i]);
         _gsm.updateContacts(nums, n);
+
+        // notification flags
+        bool sms = jsonFindBool(payload.c_str(), "notifyBySms", true);
+        bool call = jsonFindBool(payload.c_str(), "notifyByCall", true);
+        _gsm.setNotifyMode(sms, call);
+
+        // emergency SMS template
+        char tmpl[81];
+        if (jsonFindString(payload.c_str(), "emergencySmsText", tmpl, sizeof(tmpl))) {
+            _gsm.setSmsTemplate(tmpl);
+        } else {
+            _gsm.setSmsTemplate("");
+        }
+
+        // SIM number
+        char sim[16];
+        if (jsonFindString(payload.c_str(), "simNumber", sim, sizeof(sim))) {
+            _gsm.setSimNumber(sim);
+        } else {
+            _gsm.setSimNumber("");
+        }
     });
 }
 
@@ -555,7 +592,7 @@ void Workers::runEmergency(const AlertJob& j) {
     else if (rep.smsSent > 0 || rep.call != Sim800Manager::CALL_FAILED)
                                              { status = "partial";      snprintf(l1, sizeof(l1), "PARTIAL ALERT");   snprintf(l2, sizeof(l2), "SMS %u/%u CALL %s", rep.smsSent, rep.smsTotal, rep.call != Sim800Manager::CALL_FAILED ? "OK" : "NO"); }
     else                                     { status = "failed";       snprintf(l1, sizeof(l1), "ALERT FAILED");    snprintf(l2, sizeof(l2), "SMS 0/%u CALL NO", rep.smsTotal); }
-    Serial.printf("[EMERGENCY] outcome: %s (SMS %u/%u, call=%d)\n", status, rep.smsSent, rep.smsTotal, (int)rep.call);
+    Serial.printf("[EMERGENCY] outcome: %s (SMS %u/%u, call=%d, tried=%u)\n", status, rep.smsSent, rep.smsTotal, (int)rep.call, (unsigned)rep.callTried);
     pushEvent(UE_ALERT_RESULT, l1, l2);
 
     for (int attempt = 0; !backendRecorded && attempt < 6; attempt++) {

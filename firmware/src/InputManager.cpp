@@ -28,7 +28,6 @@ bool InputManager::begin() {
 
     mcpConnected = true;
 
-    // Make sure the chip is configured as expected (also self-heals if it was left half-configured).
     if (!resMgr.verifyMcpConfig()) {
         Serial.println("[WARN] MCP23017 verify failed at boot (input task will keep retrying).");
     }
@@ -94,7 +93,6 @@ void InputManager::emit(ButtonEvent ev) {
     }
 }
 
-// The emergency event must not be lost when the queue is momentarily full: it is retried every poll.
 void InputManager::flushEmergency() {
     if (emergencyUnsent && queue != nullptr) {
         ButtonEvent ev = BTN_EMERGENCY;
@@ -114,7 +112,6 @@ void InputManager::onEdge(int idx, bool pressed, uint32_t now) {
 
         if (idx == IDX_UP || idx == IDX_DOWN || idx == IDX_SELECT) {
             if (!displayAwake.load()) {
-                // First press while the OLED sleeps: wake only, never act.
                 b.wakeOnly = true;
                 stats.wakeCount++;
                 emit(BTN_WAKE);
@@ -125,7 +122,6 @@ void InputManager::onEdge(int idx, bool pressed, uint32_t now) {
                 stats.downCount++;
                 emit(BTN_DOWN);
             }
-            // SELECT: decided on release (short) or by hold time (long)
         }
         return;
     }
@@ -143,7 +139,7 @@ void InputManager::onEdge(int idx, bool pressed, uint32_t now) {
         emit(BTN_SELECT);
     }
     b.wakeOnly = false;
-    b.fired = false;    // emergency: release re-arms
+    b.fired = false;
 }
 
 void InputManager::onHold(int idx, uint32_t now) {
@@ -185,7 +181,6 @@ void InputManager::processSample(bool readOk, uint8_t raw, uint32_t now) {
     flushEmergency();
 
     if (!readOk) {
-        // A failed read is NOT "released": keep the current debounced state, count the failure.
         stats.readFailures++;
         failStreak++;
         if (failStreak == FAIL_UNHEALTHY) {
@@ -207,8 +202,6 @@ void InputManager::processSample(bool readOk, uint8_t raw, uint32_t now) {
     stats.lastRaw = raw;
 
     if (resync) {
-        // Adopt the current physical state without generating events.
-        // A button already held stays suppressed until it is released.
         for (int i = 0; i < 4; i++) {
             bool pressed = (raw & (1 << i)) == 0;
             btn[i].stable = pressed;

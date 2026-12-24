@@ -130,12 +130,16 @@ bool ResourceManager::mcpRead(uint8_t reg, uint8_t& value) {
 }
 
 // Writes the full configuration (output latch FIRST so the CS line never glitches LOW)
-// and verifies it by reading it back.
+// and verifies it by reading it back. A small delay is inserted after the writes so the
+// MCP23017 has latched GPPUA/IODIRA before the readback; without it, readback returns 0x00
+// for GPPUA and verifyMcpConfig() re-applies the config forever (buttons stay dead because
+// the pull-ups never stick).
 bool ResourceManager::mcpApplyConfig() {
     if (!mcpWrite(REG_OLATA, olatShadow)) return false;
     if (!mcpWrite(REG_IPOLA, 0x00))       return false;   // no polarity inversion
     if (!mcpWrite(REG_GPPUA, GPPUA_VALUE)) return false;
     if (!mcpWrite(REG_IODIRA, IODIRA_VALUE)) return false;
+    delay(2);                                             // let MCP23017 latch before readback
 
     uint8_t dir = 0, pu = 0, lat = 0;
     if (!mcpRead(REG_IODIRA, dir)) return false;
@@ -185,6 +189,7 @@ bool ResourceManager::verifyMcpConfig() {
                       dir, pu, lat);
         stats.mcpReconfig++;
         ok = mcpApplyConfig();
+        delay(2);
     }
     unlockI2C();
     return ok;

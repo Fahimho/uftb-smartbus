@@ -8,6 +8,7 @@ Intelligent University Transportation Monitoring and Emergency Response System.
 - `backend/` — Node.js + TypeScript backend + MQTT bridge
 - `web/` — React + TypeScript + Vite admin/student/guest UI
 - `docs/` — Phase 1 planning documents
+- `tests/` — cross-cutting test fixtures and evidence
 
 ## Quick start (development)
 

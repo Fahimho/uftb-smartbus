@@ -26,19 +26,23 @@ public:
         bool       networkOk;      // SIM ready + registered
         uint8_t    smsTotal;       // contacts configured
         uint8_t    smsSent;        // contacts for which +CMGS was confirmed
-        CallResult call;           // result of the call to the primary contact
+        CallResult call;           // best result across the fallback call loop
         bool       noContacts;     // nothing configured
+        uint8_t    callTried;      // how many contacts were dialed
     };
 
     Sim800Manager(int rxPin, int txPin, ResourceManager* rm = nullptr);
 
     bool begin();                                   // true = modem answered AT
 
-    // Called by main.cpp when MQTT receives new contacts
+    // Called by main.cpp when MQTT receives new contacts / notification config
     void updateContacts(String numbers[], int count);
+    void setNotifyMode(bool sms, bool call);        // default: both true
+    void setSmsTemplate(const char* tmpl);          // max 80 chars; empty -> default "EMERGENCY"
+    void setSimNumber(const char* num);             // for diagnostics / OLED display
 
-    // Emergency Button: SMS to ALL contacts, call the PRIMARY (index 0). Blocks the CALLING task
-    // (not the system) for up to ~2 minutes in the worst case.
+    // Emergency Button: SMS to ALL contacts (if enabled), then call contacts in order
+    // #1 -> #2 -> ... until one rings/answers (if enabled). Blocks the CALLING task.
     EmergencyReport triggerEmergency(String busId, String lat, String lon);
 
     // Admin via MQTT: call only. true = the call was placed and reached the ringing/active state.
@@ -47,14 +51,12 @@ public:
     bool sleepModem();
     bool wakeModem();
 
-    // Asks a running ADMIN call / network wait to stop early (an emergency is waiting). Safe to
-    // call from any task. triggerEmergency() clears it and is never aborted by it.
+    // Asks a running ADMIN call / network wait to stop early (an emergency is waiting).
     void requestAbort() { _abort = true; }
 
     String diagLine();
 
 private:
-    // final result of one AT exchange
     enum Result : int8_t { R_TIMEOUT = 0, R_RESULT_OK, R_ERROR, R_CME, R_CMS, R_EXPECT, R_NOCARRIER };
 
     int _rxPin;
@@ -67,13 +69,19 @@ private:
     int  _numberCount;
     portMUX_TYPE _mux;
 
-    // state (alert task only; diagLine() reads them racy-but-harmless for logging)
+    // notification config
+    bool _notifyBySms;
+    bool _notifyByCall;
+    char _smsTemplate[81];
+    char _simNumber[16];
+
+    // state (alert task only)
     bool _alive;
-    bool _sleepEnabled;        // AT+CSCLK=1 active and DTR line available
+    bool _sleepEnabled;
     bool _asleep;
     bool _simReady;
     bool _registered;
-    int  _csq;                 // 0..31, 99 = unknown, -1 = never read
+    int  _csq;
     uint32_t _atTimeouts;
     uint32_t _smsOk, _smsFail, _callOk, _callFail;
 
