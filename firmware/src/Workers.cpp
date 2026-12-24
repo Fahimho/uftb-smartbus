@@ -38,20 +38,8 @@ static void copyStr(char* dst, size_t n, const char* src) {
     dst[n - 1] = 0;
 }
 
-// Find a JSON boolean by key (true/false). Returns defaultValue if key absent.
-static bool jsonFindBool(const char* json, const char* key, bool defaultValue) {
-    if (!json || !key) return defaultValue;
-    String pat = String("\"") + key + "\"";
-    int pos = String(json).indexOf(pat);
-    if (pos < 0) return defaultValue;
-    int colon = String(json).indexOf(':', pos + pat.length());
-    if (colon < 0) return defaultValue;
-    int i = colon + 1;
-    while (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n') i++;
-    if (strncmp(json + i, "true", 4) == 0) return true;
-    if (strncmp(json + i, "false", 5) == 0) return false;
-    return defaultValue;
-}
+// NOTE: jsonFindBool now lives in JsonLite.h (inline, ARDUINO block) so both
+// NetworkManager and Workers share the same implementation.
 
 Workers::Workers(NetworkManager& net, Sim800Manager& gsm, SDManager& sd, AudioOut& audio)
     : _net(net), _gsm(gsm), _sd(sd), _audio(audio) {
@@ -375,51 +363,47 @@ void Workers::handleGps(const NetJob& j) {
     if (ok) _gpsOk++; else _gpsFail++;
 }
 
+// Phase 3: BOARDING / EXIT / ALREADY_SCANNED / NO_TRIP.
+// Attendance is a live operator action: failed/dropped scans are NOT queued or retried.
+// (Retrying 15-60s later could cross the backend 60s cooldown and be misread as a fresh
+//  EXIT/BOARDING, causing phantom state transitions — the "auto exit" glitch.)
 void Workers::handleAttendance(const NetJob& j) {
-    int code = 0;
-    String name = _net.postAttendance(String(j.s1), String(j.s2), String(j.busId), &code);
-    if (code == 201) {
+    AttendanceResult r = _net.postAttendance(String(j.s1), String(j.s2), String(j.busId));
+
+    if (r.noTrip) {
+        _attDropped++;
+        Serial.println("[ATT] no active trip: dropped (not queued)");
+        pushEvent(UE_ATTENDANCE_STATUS, "No active trip", "");
+        return;
+    }
+
+    if (r.alreadyScanned) {
+        _attDropped++;
+        Serial.printf("[ATT] already scanned (cooldown): dropped name='%s'\n", r.name.c_str());
+        pushEvent(UE_ATTENDANCE_STATUS, "Already scanned", r.name.c_str());
+        return;
+    }
+
+    if (r.code == 201 || r.type == "BOARDING" || r.type == "EXIT") {
         _attOk++;
-        if (name != "") pushEvent(UE_STUDENT, name.c_str());
+        String nm = r.name;
+        if (nm.length() == 0 || nm == "Unknown") nm = String(j.s1);
+        pushEvent(UE_STUDENT, nm.c_str(), r.type.c_str());
         return;
     }
-    if (code >= 400 && code < 500) {
-        _attDropped++;
-        Serial.printf("[ATT] backend refused the scan (HTTP %d): not retried\n", code);
-        return;
-    }
-    if (_pendingCount == MAX_PENDING_ATT) {
-        memmove(&_pending[0], &_pending[1], sizeof(PendingAtt) * (MAX_PENDING_ATT - 1));
-        _pendingCount--;
-        _attDropped++;
-    }
-    PendingAtt& p = _pending[_pendingCount++];
-    copyStr(p.busId, sizeof(p.busId), j.busId);
-    copyStr(p.uid, sizeof(p.uid), j.s1);
-    copyStr(p.type, sizeof(p.type), j.s2);
-    p.queuedMs = millis();
-    Serial.printf("[ATT] not delivered (code %d): queued for retry (%d waiting)\n", code, _pendingCount);
+
+    // 4xx / 5xx / transport error -> drop, do NOT queue, do NOT retry.
+    _attDropped++;
+    Serial.printf("[ATT] scan not delivered (code %d): dropped, not retried\n", r.code);
 }
 
 void Workers::retryPending(uint32_t now) {
-    if (_pendingCount == 0 || (int32_t)(now - _nextPendingMs) < 0 || !_net.isConnected()) return;
-    _nextPendingMs = now + PENDING_ATT_RETRY;
-
-    PendingAtt p = _pending[0];
-    if (now - p.queuedMs > PENDING_ATT_MAXAGE) {
-        memmove(&_pending[0], &_pending[1], sizeof(PendingAtt) * (_pendingCount - 1));
-        _pendingCount--;
-        _attDropped++;
-        return;
-    }
-    int code = 0;
-    String name = _net.postAttendance(String(p.uid), String(p.type), String(p.busId), &code);
-    _attRetried++;
-    if (code == 201 || (code >= 400 && code < 500)) {
-        memmove(&_pending[0], &_pending[1], sizeof(PendingAtt) * (_pendingCount - 1));
-        _pendingCount--;
-        if (code == 201) { _attOk++; if (name != "") pushEvent(UE_STUDENT, name.c_str()); }
-        else _attDropped++;
+    // Attendance retry is disabled (see handleAttendance above).
+    // Discard any stale pending entries so they can never be re-submitted.
+    (void)now;
+    if (_pendingCount > 0) {
+        Serial.printf("[ATT] discarding %d stale pending entries (retry disabled)\n", _pendingCount);
+        _pendingCount = 0;
     }
 }
 

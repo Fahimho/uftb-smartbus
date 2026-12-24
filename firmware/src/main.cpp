@@ -43,7 +43,7 @@
 const char* BACKEND_URL = "http://192.168.0.104:5000";
 const char* MQTT_SERVER = "nf9aa1f2.ala.asia-southeast1.emqxsl.com";
 String BUS_ID = "UNASSIGNED";
-String g_simNumber = "";   // NEW: shown on OLED BUS INFO
+String g_simNumber = "";   // shown on OLED BUS INFO
 Preferences preferences;
 
 Adafruit_SSD1306 display(128, 64, &Wire, -1);
@@ -687,17 +687,24 @@ void drawCurrentScreen() {
         oledPush();
     }
     else if (currentScreen == SCREEN_TRIPS) {
-        String items[] = {tripActive ? "1. End Trip" : "1. Start Trip", "2. Passenger List", "3. Back"};
+        String items[] = {tripActive ? "1. End Trip" : "1. Start Trip", "2. Student List", "3. Back"};
         drawMenu("TRIPS", items, 3);
     }
     else if (currentScreen == SCREEN_PASSENGERS) {
         display.clearDisplay();
         display.setCursor(0, 0);
-        display.println("PASSENGERS");
+        display.println("STUDENT LIST");
         if (recentNamesCount == 0) {
-            display.println("No scans yet.");
+            display.println("No students onboard.");
         } else {
-            for (int i = 0; i < recentNamesCount && i < 5; i++) display.println(recentNames[i]);
+            display.print("Total: ");
+            display.println(recentNamesCount);
+            for (int i = 0; i < recentNamesCount && i < 4; i++) display.println(recentNames[i]);
+            if (recentNamesCount > 4) {
+                display.print("+");
+                display.print(recentNamesCount - 4);
+                display.println(" more");
+            }
         }
         display.setCursor(0, 56);
         display.println("[SELECT to Back]");
@@ -1293,12 +1300,49 @@ void loop() {
                     registerActivity();
                     showTempMessage(String(ue.a), String(ue.b), 3000);
                     break;
-                case UE_STUDENT:
-                    if (recentNamesCount < 10) recentNames[recentNamesCount++] = String(ue.a);
-                    else {
-                        for (int i = 0; i < 9; i++) recentNames[i] = recentNames[i+1];
-                        recentNames[9] = String(ue.a);
+                case UE_STUDENT: {
+                    // ue.a = student name (or UID fallback), ue.b = "BOARDING" | "EXIT"
+                    String nm = String(ue.a);
+                    if (nm.length() == 0 || nm == "Unknown") nm = "Unknown";
+                    bool isExit = (String(ue.b) == "EXIT");
+                    if (isExit) {
+                        // Remove the student from the onboard list (and drop the count).
+                        int found = -1;
+                        for (int i = 0; i < recentNamesCount; i++) {
+                            if (recentNames[i] == nm) { found = i; break; }
+                        }
+                        if (found >= 0) {
+                            for (int k = found; k + 1 < recentNamesCount; k++) recentNames[k] = recentNames[k + 1];
+                            recentNamesCount--;
+                            if (recentNamesCount < 0) recentNamesCount = 0;
+                        }
+                        registerActivity();
+                        showTempMessage("EXIT OK", nm, 2500);
+                    } else {
+                        // BOARDING (or empty type from an older backend -> treat as boarding).
+                        bool present = false;
+                        for (int i = 0; i < recentNamesCount; i++) {
+                            if (recentNames[i] == nm) { present = true; break; }
+                        }
+                        if (!present) {
+                            if (recentNamesCount < 10) {
+                                recentNames[recentNamesCount++] = nm;
+                            } else {
+                                for (int i = 0; i < 9; i++) recentNames[i] = recentNames[i + 1];
+                                recentNames[9] = nm;
+                            }
+                        }
+                        registerActivity();
+                        showTempMessage("BOARDING OK", nm, 2500);
                     }
+                    if (currentScreen == SCREEN_PASSENGERS) drawCurrentScreen();
+                    break;
+                }
+                case UE_ATTENDANCE_STATUS:
+                    // ue.a = "Already scanned" | "No active trip", ue.b = student name (optional)
+                    registerActivity();
+                    startBeeps(1, 120, 0);   // short reject beep
+                    showTempMessage(String(ue.a), String(ue.b), 2500);
                     break;
                 case UE_ALERT_RESULT:
                 case UE_AUDIO_RESULT:
@@ -1359,7 +1403,10 @@ void loop() {
 
     if (rfid.scan()) {
         String uid = rfid.getLastUID();
-        showTempMessage("BOARDING...", "UID: " + uid, 2000);
+        registerActivity();
+        showTempMessage("SCANNING...", "UID: " + uid, 2000);
+        // Backend is authoritative: it decides BOARDING / EXIT / ALREADY_SCANNED / NO_TRIP.
+        // "BOARDING" here is only the legacy request field; the server ignores it.
         if (!workers.enqueueAttendance(BUS_ID.c_str(), uid.c_str(), "BOARDING")) {
             Serial.println("[RFID] attendance queue full: scan dropped");
         }

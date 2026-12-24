@@ -275,26 +275,39 @@ router.post("/end", async (req: Request, res: Response) => {
 });
 
 // ==========================================
-// 6. Record Attendance (NOW RETURNS STUDENT NAME)
+// 6. Record Attendance (BOARDING / EXIT / ALREADY_SCANNED)
+//    Backend is authoritative:
+//    - no active trip -> 400 (no doc)
+//    - no previous scan for this uid in this trip -> BOARDING
+//    - last BOARDING <60s -> alreadyScanned (no doc)
+//    - last BOARDING >=60s -> EXIT
+//    - last EXIT <60s -> alreadyScanned (no doc)
+//    - last EXIT >=60s -> BOARDING (re-board)
 // ==========================================
+const ATTENDANCE_COOLDOWN_MS = 60 * 1000;
+
 router.post("/attendance", async (req: Request, res: Response) => {
   try {
     const { uid, type, busId, studentName } = req.body;
 
-    if (!uid || !type || !busId) {
-       res.status(400).json({ error: "Missing uid, type, or busId" });
-       return;
+    if (!uid || !busId) {
+      res.status(400).json({ error: "Missing uid or busId" });
+      return;
     }
 
-    const activeTrips = await db.collection("trips").where("busId", "==", busId).where("status", "==", "IN_PROGRESS").get();
+    const activeTrips = await db.collection("trips")
+      .where("busId", "==", busId)
+      .where("status", "==", "IN_PROGRESS")
+      .get();
 
     if (activeTrips.empty) {
-       res.status(400).json({ error: "No active trip. Ignoring scan." });
-       return;
+      res.status(400).json({ error: "No active trip. Ignoring scan." });
+      return;
     }
 
     const tripId = activeTrips.docs[0]!.id;
-    
+
+    // Resolve student name from users.rfidUid (same as before)
     let finalName = studentName || "Unknown";
     const studentQuery = await db.collection("users").where("rfidUid", "==", uid).get();
     if (!studentQuery.empty) {
@@ -303,18 +316,79 @@ router.post("/attendance", async (req: Request, res: Response) => {
       finalName = studentName;
     }
 
+    // Latest attendance doc for this uid in this trip
+    const prevSnap = await db.collection("tripAttendance")
+      .where("busId", "==", busId)
+      .where("tripId", "==", tripId)
+      .where("uid", "==", uid)
+      .get();
+
+    let lastType = "";
+    let lastTsMs = 0;
+    if (!prevSnap.empty) {
+      let latestDoc: any = null;
+      let latestMs = 0;
+      for (const d of prevSnap.docs) {
+        const data: any = d.data();
+        const ms = new Date(data.timestamp).getTime();
+        if (ms > latestMs) { latestMs = ms; latestDoc = data; }
+      }
+      if (latestDoc) {
+        lastType = latestDoc.type || "";
+        lastTsMs = latestMs;
+      }
+    }
+
+    const now = Date.now();
+    const withinCooldown = (lastTsMs > 0) && (now - lastTsMs < ATTENDANCE_COOLDOWN_MS);
+
+    let resolvedType = "";
+    if (lastType === "") {
+      resolvedType = "BOARDING";
+    } else if (lastType === "BOARDING") {
+      if (withinCooldown) {
+        res.status(200).json({
+          message: "Already scanned",
+          studentName: finalName,
+          type: "",
+          alreadyScanned: true
+        });
+        return;
+      }
+      resolvedType = "EXIT";
+    } else if (lastType === "EXIT") {
+      if (withinCooldown) {
+        res.status(200).json({
+          message: "Already scanned",
+          studentName: finalName,
+          type: "",
+          alreadyScanned: true
+        });
+        return;
+      }
+      resolvedType = "BOARDING";
+    } else {
+      // Unknown last type -> treat as fresh boarding
+      resolvedType = "BOARDING";
+    }
+
     const eventData = {
-      uid, type, busId, tripId,
+      uid,
+      type: resolvedType,
+      busId,
+      tripId,
       studentName: finalName,
-      timestamp: new Date().toISOString(),
+      timestamp: new Date(now).toISOString(),
     };
 
     const docRef = await db.collection("tripAttendance").add(eventData);
-    
-    res.status(201).json({ 
-      message: "Attendance recorded", 
+
+    res.status(201).json({
+      message: "Attendance recorded",
       eventId: docRef.id,
-      studentName: finalName 
+      studentName: finalName,
+      type: resolvedType,
+      alreadyScanned: false
     });
   } catch (error: any) {
     res.status(500).json({ error: error.message });

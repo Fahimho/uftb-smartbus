@@ -147,9 +147,11 @@ void NetworkManager::setContactsUpdateCallback(std::function<void(String)> callb
 // HTTP
 // ---------------------------------------------------------------------------------------------
 
-String NetworkManager::postAttendance(String uid, String type, String busId, int* codeOut) {
-    if (codeOut) *codeOut = -100;               // -100 = not attempted (offline)
-    if (!isConnected()) return "";
+AttendanceResult NetworkManager::postAttendance(String uid, String type, String busId) {
+    AttendanceResult r;
+    r.code = -100;
+    if (!isConnected()) return r;
+
     HTTPClient http;
     http.begin(url("/api/trips/attendance"));
     configureHttp(http, HTTP_TIMEOUT_MS);
@@ -158,18 +160,34 @@ String NetworkManager::postAttendance(String uid, String type, String busId, int
                      "\",\"busId\":\"" + jsonEscape(busId) + "\"}";
 
     int httpResponseCode = http.POST(payload);
-    if (codeOut) *codeOut = httpResponseCode;
-    String studentName = "";
+    r.code = httpResponseCode;
+
+    String body = "";
+    if (httpResponseCode > 0) body = http.getString();
 
     if (httpResponseCode == 201) {
-        // {"message":"Attendance recorded","eventId":"...","studentName":"Fahim"}
-        studentName = jsonGetString(http.getString(), "studentName");
+        // {"message":"Attendance recorded","eventId":"...","studentName":"Fahim",
+        //  "type":"BOARDING"|"EXIT","alreadyScanned":false}
+        r.name = jsonGetString(body, "studentName");
+        r.type = jsonGetString(body, "type");
+        r.alreadyScanned = (body.indexOf("\"alreadyScanned\":true") >= 0);
+    } else if (httpResponseCode == 200) {
+        // cooldown reject: {"message":"Already scanned","studentName":"...","type":"","alreadyScanned":true}
+        r.name = jsonGetString(body, "studentName");
+        r.alreadyScanned = (body.indexOf("\"alreadyScanned\":true") >= 0);
+    } else if (httpResponseCode == 400) {
+        // no active trip (backend returns { "error": "No active trip. Ignoring scan." })
+        if (body.indexOf("No active trip") >= 0) {
+            r.noTrip = true;
+        } else {
+            Serial.printf("[HTTP] attendance -> 400 body='%s'\n", body.c_str());
+        }
     } else {
         Serial.printf("[HTTP] attendance -> %d\n", httpResponseCode);
     }
 
     http.end();
-    return studentName;
+    return r;
 }
 
 bool NetworkManager::postGPS(String busId, double lat, double lng, double speed, String status, int* codeOut) {

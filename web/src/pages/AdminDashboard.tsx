@@ -35,6 +35,7 @@ connectStorageEmulator(storage, "127.0.0.1", 9199);
    HELPERS
    - formatTTL: "expires in Xh Ym" for voice broadcasts
    - isValidBdPhone: accepts 01XXXXXXXXX (11 digits) or +8801XXXXXXXXX
+   - formatBDDate / formatBDTime: Asia/Dhaka, 12h AM/PM
    ============================================================ */
 
 function formatTTL(expiresAtIso: string): string {
@@ -54,6 +55,32 @@ function isValidBdPhone(raw: string): boolean {
   if (!/^\+?[0-9]+$/.test(s)) return false;
   let digits = s.startsWith("+880") ? "0" + s.slice(4) : s.startsWith("880") ? "0" + s.slice(3) : s;
   return /^01[0-9]{9}$/.test(digits);
+}
+
+// --- Bangladesh date/time helpers (12h AM/PM, Asia/Dhaka) ---
+function formatBDDate(ts: any): string {
+  if (!ts) return "--";
+  const d = new Date(ts);
+  if (isNaN(d.getTime())) return "--";
+  return d.toLocaleDateString("en-GB", {
+    timeZone: "Asia/Dhaka",
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+  });
+}
+
+function formatBDTime(ts: any): string {
+  if (!ts) return "--";
+  const d = new Date(ts);
+  if (isNaN(d.getTime())) return "--";
+  return d.toLocaleTimeString("en-US", {
+    timeZone: "Asia/Dhaka",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: true,
+  });
 }
 
 /* ============================================================
@@ -627,6 +654,7 @@ export default function AdminDashboard() {
               <table style={{ width: "100%", borderCollapse: "collapse" }}>
                 <thead>
                   <tr style={{ background: "#f8fafc", textAlign: "left", fontSize: 14, color: "#64748b" }}>
+                    <th style={{ padding: "16px 24px", fontWeight: 600 }}>Date</th>
                     <th style={{ padding: "16px 24px", fontWeight: 600 }}>Time</th>
                     <th style={{ padding: "16px 24px", fontWeight: 600 }}>UID</th>
                     <th style={{ padding: "16px 24px", fontWeight: 600 }}>Type</th>
@@ -636,10 +664,11 @@ export default function AdminDashboard() {
                 <tbody>
                   {events.map(ev => (
                     <tr key={ev.id} style={{ borderTop: "1px solid #e2e8f0" }}>
-                      <td style={{ padding: "16px 24px", color: "#64748b" }}>{new Date(ev.timestamp).toLocaleTimeString()}</td>
+                      <td style={{ padding: "16px 24px", color: "#64748b" }}>{formatBDDate(ev.timestamp)}</td>
+                      <td style={{ padding: "16px 24px", color: "#64748b" }}>{formatBDTime(ev.timestamp)}</td>
                       <td style={{ padding: "16px 24px", fontWeight: "bold" }}>{ev.uid}</td>
                       <td style={{ padding: "16px 24px" }}>
-                        <span style={{ background: "#dbeafe", color: "#1e40af", padding: "4px 8px", borderRadius: 12, fontSize: 12, fontWeight: "bold" }}>{ev.type}</span>
+                        <span style={{ background: ev.type === "BOARDING" ? "#dbeafe" : "#fce7f3", color: ev.type === "BOARDING" ? "#1e40af" : "#9d174d", padding: "4px 8px", borderRadius: 12, fontSize: 12, fontWeight: "bold" }}>{ev.type}</span>
                       </td>
                       <td style={{ padding: "16px 24px" }}>{getBusName(ev.busId)} ({ev.busId})</td>
                     </tr>
@@ -667,7 +696,9 @@ export default function AdminDashboard() {
                 <tr style={{ background: "#f8fafc", textAlign: "left", fontSize: 14, color: "#64748b" }}>
                   <th style={{ padding: "16px 24px", fontWeight: 600 }}>Bus</th>
                   <th style={{ padding: "16px 24px", fontWeight: 600 }}>Trip ID</th>
+                  <th style={{ padding: "16px 24px", fontWeight: 600 }}>Start Date</th>
                   <th style={{ padding: "16px 24px", fontWeight: 600 }}>Start Time</th>
+                  <th style={{ padding: "16px 24px", fontWeight: 600 }}>End Date</th>
                   <th style={{ padding: "16px 24px", fontWeight: 600 }}>End Time</th>
                   <th style={{ padding: "16px 24px", fontWeight: 600 }}>Status</th>
                 </tr>
@@ -685,8 +716,10 @@ export default function AdminDashboard() {
                   >
                     <td style={{ padding: "16px 24px", fontWeight: "bold" }}>{getBusName(trip.busId)} ({trip.busId})</td>
                     <td style={{ padding: "16px 24px", fontSize: 12 }}>{trip.id}</td>
-                    <td style={{ padding: "16px 24px", color: "#64748b" }}>{new Date(trip.startedAt).toLocaleString()}</td>
-                    <td style={{ padding: "16px 24px", color: "#64748b" }}>{trip.endedAt ? new Date(trip.endedAt).toLocaleString() : "--"}</td>
+                    <td style={{ padding: "16px 24px", color: "#64748b" }}>{formatBDDate(trip.startedAt)}</td>
+                    <td style={{ padding: "16px 24px", color: "#64748b" }}>{formatBDTime(trip.startedAt)}</td>
+                    <td style={{ padding: "16px 24px", color: "#64748b" }}>{trip.endedAt ? formatBDDate(trip.endedAt) : "--"}</td>
+                    <td style={{ padding: "16px 24px", color: "#64748b" }}>{trip.endedAt ? formatBDTime(trip.endedAt) : "--"}</td>
                     <td style={{ padding: "16px 24px" }}>
                       <span style={{ background: trip.status === "IN_PROGRESS" ? "#dcfce7" : "#f1f5f9", color: trip.status === "IN_PROGRESS" ? "#166534" : "#475569", padding: "4px 8px", borderRadius: 12, fontSize: 12, fontWeight: "bold" }}>
                         {trip.status}
@@ -712,6 +745,7 @@ export default function AdminDashboard() {
                 <table style={{ width: "100%", borderCollapse: "collapse" }}>
                   <thead>
                     <tr style={{ background: "#e2e8f0", textAlign: "left", fontSize: 14, color: "#475569" }}>
+                      <th style={{ padding: "12px 16px", fontWeight: 600 }}>Date</th>
                       <th style={{ padding: "12px 16px", fontWeight: 600 }}>Time</th>
                       <th style={{ padding: "12px 16px", fontWeight: 600 }}>Student</th>
                       <th style={{ padding: "12px 16px", fontWeight: 600 }}>Card UID</th>
@@ -721,7 +755,8 @@ export default function AdminDashboard() {
                   <tbody>
                     {viewingTripEvents.map(ev => (
                       <tr key={ev.id} style={{ borderTop: "1px solid #cbd5e1" }}>
-                        <td style={{ padding: "12px 16px", color: "#475569" }}>{new Date(ev.timestamp).toLocaleTimeString()}</td>
+                        <td style={{ padding: "12px 16px", color: "#475569" }}>{formatBDDate(ev.timestamp)}</td>
+                        <td style={{ padding: "12px 16px", color: "#475569" }}>{formatBDTime(ev.timestamp)}</td>
                         <td style={{ padding: "12px 16px", fontWeight: "bold" }}>{ev.studentName || "Unknown"}</td>
                         <td style={{ padding: "12px 16px" }}>{ev.uid}</td>
                         <td style={{ padding: "12px 16px" }}>
@@ -757,7 +792,9 @@ export default function AdminDashboard() {
                   <h3 style={{ margin: 0, color: "#b91c1c", display: "flex", alignItems: "center", gap: 8 }}>
                     <AlertTriangle /> EMERGENCY: {getBusName(em.busId)} ({em.busId})
                   </h3>
-                  <p style={{ margin: "8px 0" }}><strong>Time:</strong> {new Date(em.timestamp).toLocaleString()}</p>
+                  <p style={{ margin: "8px 0" }}>
+                    <strong>Date:</strong> {formatBDDate(em.timestamp)} &nbsp; <strong>Time:</strong> {formatBDTime(em.timestamp)}
+                  </p>
                   
                   <div style={{ background: "white", padding: 12, borderRadius: 6, marginBottom: 16 }}>
                     <p style={{ margin: 0, fontSize: 14, color: "#b91c1c" }}>
@@ -1265,7 +1302,7 @@ export default function AdminDashboard() {
                   {broadcasts.map(b => (
                     <div key={b.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: 12, border: "1px solid #e2e8f0", borderRadius: 8, background: "#f8fafc" }}>
                       <div>
-                        {b.timeLabel || new Date(b.createdAt).toLocaleTimeString()} · {b.durationSec || 0}s ·{" "}
+                        {formatBDDate(b.createdAt)} {formatBDTime(b.createdAt)} · {b.durationSec || 0}s ·{" "}
                         <span style={{ color: "#f59e0b", fontSize: 12 }}>{formatTTL(b.expiresAt)}</span>
                       </div>
                       <button onClick={() => handleDeleteBroadcast(b.id)} style={{ padding: "6px 12px", background: "#ef4444", color: "white", border: "none", borderRadius: 6, cursor: "pointer", fontSize: 12, fontWeight: "bold", display: "flex", alignItems: "center", gap: 6 }}>
@@ -1322,7 +1359,7 @@ export default function AdminDashboard() {
                     <div key={v.id} style={{ padding: 16, border: "1px solid #e2e8f0", borderRadius: 8, background: "#f8fafc" }}>
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
                         <strong>Recording from {getBusName(v.busId)}</strong>
-                        <span style={{ color: "#64748b", fontSize: 14 }}>{new Date(v.uploadedAt).toLocaleString()} · {v.durationSeconds}s</span>
+                        <span style={{ color: "#64748b", fontSize: 14 }}>{formatBDDate(v.uploadedAt)} {formatBDTime(v.uploadedAt)} · {v.durationSeconds}s</span>
                       </div>
                       {voiceUrls[v.id] && (
                         <audio controls src={voiceUrls[v.id]} style={{ width: "100%" }} />
@@ -1531,7 +1568,7 @@ function PhotoGallery({ selectedBusId, busName }: { selectedBusId: string, busNa
         )}
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 16 }}>
           <div style={{ fontSize: 14, color: "#64748b" }}>
-            <strong>Captured:</strong> {new Date(current.uploadedAt).toLocaleString()}
+            <strong>Captured Date:</strong> {formatBDDate(current.uploadedAt)} &nbsp; <strong>Time:</strong> {formatBDTime(current.uploadedAt)}
           </div>
           <div style={{ display: "flex", gap: 8 }}>
             <button onClick={() => handleDownload(current.id)} style={{ padding: "8px 16px", background: "#3b82f6", color: "white", border: "none", borderRadius: 6, cursor: "pointer", display: "flex", alignItems: "center", gap: 6, fontWeight: "bold" }}>

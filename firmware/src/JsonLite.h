@@ -115,4 +115,21 @@ inline String jsonEscape(const String& s) {
     jsonEscapeInto(s.c_str(), buf, sizeof(buf));
     return String(buf);
 }
+
+// Finds a JSON boolean by key (true/false). Returns defaultValue if the key is absent or its
+// value is not a bare true/false literal. Works on flat JSON objects (same scope as the other
+// helpers). Moved here from Workers.cpp so NetworkManager can also parse "alreadyScanned".
+inline bool jsonFindBool(const char* json, const char* key, bool defaultValue) {
+    if (!json || !key) return defaultValue;
+    String pat = String("\"") + key + "\"";
+    int pos = String(json).indexOf(pat);
+    if (pos < 0) return defaultValue;
+    int colon = String(json).indexOf(':', pos + pat.length());
+    if (colon < 0) return defaultValue;
+    int i = colon + 1;
+    while (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n') i++;
+    if (strncmp(json + i, "true", 4) == 0) return true;
+    if (strncmp(json + i, "false", 5) == 0) return false;
+    return defaultValue;
+}
 #endif

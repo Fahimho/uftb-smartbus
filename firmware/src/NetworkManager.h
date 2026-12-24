@@ -14,6 +14,16 @@
 //     state (every call owns its HTTPClient), so the two tasks may use them concurrently;
 //   * every request has a bounded connect timeout and total timeout.
 // Every call can report the HTTP status through the optional `codeOut` (negative = transport error).
+
+// Result of POST /api/trips/attendance (Phase 3: BOARDING / EXIT / ALREADY_SCANNED / NO_TRIP)
+struct AttendanceResult {
+    bool   alreadyScanned = false;   // backend rejected: same UID within 60 s cooldown
+    bool   noTrip         = false;   // backend: no active trip for this bus (HTTP 400)
+    String name;                     // student display name ("" if unknown)
+    String type;                     // "BOARDING" or "EXIT" when accepted, "" otherwise
+    int    code           = -100;    // HTTP status; -100 = not attempted (offline)
+};
+
 class NetworkManager {
 public:
     NetworkManager(const char* ssid, const char* password, const char* backendUrl, const char* mqttServer);
@@ -26,12 +36,12 @@ public:
     void setBusId(String busId);
     String getBusId() { return _busId; }
 
-    // Returns the student name ("" = not recorded; use codeOut to tell 4xx from network failure).
-    String postAttendance(String uid, String type, String busId, int* codeOut = nullptr);
+    // Phase 3: returns AttendanceResult (name, type, alreadyScanned, noTrip, code).
+    AttendanceResult postAttendance(String uid, String type, String busId);
 
     bool postGPS(String busId, double lat, double lng, double speed, String status, int* codeOut = nullptr);
-    
-        // Returns true if the bus has an active IN_PROGRESS trip on the backend.
+
+    // Returns true if the bus has an active IN_PROGRESS trip on the backend.
     // Also returns the current tripId (empty if none). Used to keep OLED in sync.
     bool fetchActiveTrip(const String& busId, String& tripIdOut, int* codeOut = nullptr);
 

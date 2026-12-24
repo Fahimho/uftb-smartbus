@@ -19,6 +19,32 @@ if (window.location.hostname === 'localhost' || window.location.hostname === '12
   connectFirestoreEmulator(db, "127.0.0.1", 8080);
 }
 
+// --- Bangladesh date/time helpers (12h AM/PM, Asia/Dhaka) ---
+function formatBDDate(ts: any): string {
+  if (!ts) return "--";
+  const d = new Date(ts);
+  if (isNaN(d.getTime())) return "--";
+  return d.toLocaleDateString("en-GB", {
+    timeZone: "Asia/Dhaka",
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+  });
+}
+
+function formatBDTime(ts: any): string {
+  if (!ts) return "--";
+  const d = new Date(ts);
+  if (isNaN(d.getTime())) return "--";
+  return d.toLocaleTimeString("en-US", {
+    timeZone: "Asia/Dhaka",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: true,
+  });
+}
+
 // Custom Zoom Controls
 function CustomZoomControls() {
   const map = useMap();
@@ -30,7 +56,7 @@ function CustomZoomControls() {
   );
 }
 
-// NEW: Component to auto-follow the bus
+// Component to auto-follow the bus
 function MapFollower({ center }: { center: [number, number] }) {
   const map = useMap();
   useEffect(() => {
@@ -162,6 +188,21 @@ export default function LiveMap({ userRole = "operator", targetBusId = "BUS-01" 
     return (R * c).toFixed(2);
   };
 
+  // --- Derived: latest attendance state per studentName (BOARDING / EXIT) ---
+  // Use it so "already boarded" is TRUE only if the latest state is BOARDING.
+  const latestAttendanceByStudent = (() => {
+    const map = new Map<string, any>();
+    for (const att of attendance) {
+      const key = att.studentName || att.uid;
+      if (!key) continue;
+      const prev = map.get(key);
+      if (!prev || new Date(att.timestamp).getTime() > new Date(prev.timestamp).getTime()) {
+        map.set(key, att);
+      }
+    }
+    return map;
+  })();
+
   if (loading) return <div style={{ padding: 20 }}>Loading Map...</div>;
   const center: [number, number] = busData ? [busData.lat, busData.lng] : defaultCenter;
 
@@ -178,13 +219,13 @@ export default function LiveMap({ userRole = "operator", targetBusId = "BUS-01" 
         {busData && !isStale && !checking && (
           <div style={{ background: "#dcfce7", padding: "12px 24px", borderRadius: 8, display: "flex", justifyContent: "space-between", fontWeight: "bold", color: "#166534", border: "1px solid #10b981" }}>
             <span>🟢 {busName} ({targetBusId}) is {busData.status} at {busData.speed} km/h</span>
-            <span>Live: {new Date(busData.updatedAt).toLocaleTimeString()}</span>
+            <span>Live: {formatBDDate(busData.updatedAt)} {formatBDTime(busData.updatedAt)}</span>
           </div>
         )}
         {busData && isStale && !checking && (
           <div style={{ background: "#fee2e2", padding: "12px 24px", borderRadius: 8, display: "flex", justifyContent: "space-between", fontWeight: "bold", color: "#991b1b", border: "1px solid #ef4444" }}>
             <span>🔴 {busName} ({targetBusId}) GPS OFFLINE - Last known location</span>
-            <span>Last Seen: {new Date(busData.updatedAt).toLocaleTimeString()}</span>
+            <span>Last Seen: {formatBDDate(busData.updatedAt)} {formatBDTime(busData.updatedAt)}</span>
           </div>
         )}
       </div>
@@ -211,7 +252,7 @@ export default function LiveMap({ userRole = "operator", targetBusId = "BUS-01" 
                     <strong>{busName} ({targetBusId})</strong><br />
                     Status: <span style={{ color: isStale ? "red" : "green" }}>{isStale ? "OFFLINE" : busData.status}</span><br />
                     Speed: {busData.speed} km/h<br />
-                    <small>Updated: {new Date(busData.updatedAt).toLocaleTimeString()}</small>
+                    <small>Updated: {formatBDDate(busData.updatedAt)} {formatBDTime(busData.updatedAt)}</small>
                   </div>
                 </Popup>
               </Marker>
@@ -222,9 +263,9 @@ export default function LiveMap({ userRole = "operator", targetBusId = "BUS-01" 
               const isSelf = req.studentId === user?.uid || req.studentName === user?.displayName;
               const distanceNum = busData ? Number(calcDistance(busData.lat, busData.lng, req.lat, req.lng)) : 999;
               const busIsHere = distanceNum < 0.05 && busData?.speed < 2;
-              const hasBoarded = attendance.some(
-                (att) => att.studentName === req.studentName && att.type === "BOARDING"
-              );
+              // NEW: only hide the pin if the student's LATEST attendance state is BOARDING.
+              const latestAtt = latestAttendanceByStudent.get(req.studentName);
+              const hasBoarded = latestAtt ? latestAtt.type === "BOARDING" : false;
               
               if (hasBoarded || busIsHere) return null;
               if (!isOperator && !isSelf) return null;

@@ -146,6 +146,7 @@ bool Sim800Manager::begin() {
     Serial.println("[SIM800] modem sleep disabled (DTR not wired): modem stays awake");
     return true;
 }
+
 bool Sim800Manager::wakeModem() {
     if (_asleep && _rm) {
         _rm->setModemDTR(false);
@@ -272,10 +273,15 @@ Sim800Manager::CallResult Sim800Manager::dial(const char* number, uint32_t ringM
             continue;
         }
         seenCall = true;
-        if (stat == 0) { best = CALL_ANSWERED; }
-        else if (stat == 3 && best == CALL_FAILED) { best = CALL_RINGED; }
+        if (stat == 0) {
+            best = CALL_ANSWERED;
+            break;                          // answered -> hang up now (saves credit)
+        }
+        else if (stat == 3 && best == CALL_FAILED) {
+            best = CALL_RINGED;
+        }
     }
-    exchange("ATH", 3000);
+    exchange("ATH", 3000);                  // hang up
     return best;
 }
 
@@ -374,7 +380,7 @@ Sim800Manager::EmergencyReport Sim800Manager::triggerEmergency(String busId, Str
     if (noLoc) snprintf(text, sizeof(text), "%s\nBus: %s\nLocation: GPS unavailable", baseText, safeBus.c_str());
     else       snprintf(text, sizeof(text), "%s\nBus: %s\nLat: %s, Lng: %s", baseText, safeBus.c_str(), lat.c_str(), lon.c_str());
 
-    // 1) SMS to ALL contacts (if enabled)
+    // 1) SMS to ALL contacts (if enabled): up to 2 attempts per contact
     if (_notifyBySms) {
         for (int i = 0; i < count; i++) {
             bool ok = false;
@@ -390,21 +396,34 @@ Sim800Manager::EmergencyReport Sim800Manager::triggerEmergency(String busId, Str
         Serial.println("[SIM800] SMS disabled by config");
     }
 
-    // 2) Sequential call fallback #1 -> #2 -> ... with 30 s ring each (if enabled)
+    // 2) Call: per contact, up to 3 attempts (retry same number on CALL_FAILED).
+    //    Stop at first RINGED/ANSWERED. If all attempts on a contact fail, move to next contact.
     if (_notifyByCall) {
+        static const int CALL_ATTEMPTS_PER_CONTACT = 3;
         for (int i = 0; i < count; i++) {
-            Serial.printf("[SIM800] Calling contact %d\n", i + 1);
-            rep.callTried++;
-            CallResult c = dial(nums[i], 30000);   // 30 s per number
-            rep.call = c;
+            CallResult c = CALL_FAILED;
+            for (int attempt = 1; attempt <= CALL_ATTEMPTS_PER_CONTACT; attempt++) {
+                Serial.printf("[SIM800] Calling contact %d (attempt %d/%d)\n",
+                              i + 1, attempt, CALL_ATTEMPTS_PER_CONTACT);
+                rep.callTried++;
+                c = dial(nums[i], 30000);   // 30 s per attempt
+                rep.call = c;
+                if (c != CALL_FAILED) {
+                    _callOk++;
+                    Serial.printf("[SIM800] Call to contact %d result: %s (attempt %d)\n",
+                                  i + 1, c == CALL_ANSWERED ? "ANSWERED" : "RINGED (not answered)", attempt);
+                    break;
+                } else {
+                    _callFail++;
+                    Serial.printf("[SIM800] Call to contact %d FAILED (attempt %d/%d)\n",
+                                  i + 1, attempt, CALL_ATTEMPTS_PER_CONTACT);
+                    if (attempt < CALL_ATTEMPTS_PER_CONTACT) {
+                        vTaskDelay(pdMS_TO_TICKS(1000));
+                    }
+                }
+            }
             if (c != CALL_FAILED) {
-                _callOk++;
-                Serial.printf("[SIM800] Call to contact %d result: %s\n", i + 1,
-                              c == CALL_ANSWERED ? "ANSWERED" : "RINGED (not answered)");
-                break;                             // stop on first non-failed
-            } else {
-                _callFail++;
-                Serial.printf("[SIM800] Call to contact %d FAILED; trying next\n", i + 1);
+                break;
             }
         }
     } else {
